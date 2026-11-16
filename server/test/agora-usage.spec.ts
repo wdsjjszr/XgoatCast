@@ -35,8 +35,9 @@ function fixture() {
     return new Response(JSON.stringify(body), { status: 200 });
   }) as any;
   const db = new DatabaseService(), analytics = new AnalyticsService(db), accounts = new AgoraAccountsService(db);
-  let usage = new AgoraUsageService(db, accounts, analytics);
-  let sessions = new SessionService(db, new AgoraService(db), new EventBusService(), analytics, usage);
+  const bus = new EventBusService();
+  let usage = new AgoraUsageService(db, accounts, analytics, bus);
+  let sessions = new SessionService(db, new AgoraService(db), bus, analytics, usage);
   const space = db.createSpace({ platform: 'heychat', externalId: 'usage-room', displayName: 'Usage room', ownerId: 'owner' });
   db.updateServer(space.serverId, { bound: 1, agoraAppId: appId, agoraAppCertificate: certificate });
   const create = () => sessions.createSession({ platform: 'heychat', spaceId: space.serverId, externalSpaceId: space.externalId, externalChannelId: 'channel', sharerUserId: 'owner', sharerUsername: 'Owner' });
@@ -47,23 +48,25 @@ function fixture() {
     sequence, online, video, uid: n === 0 ? 1 : 100 + n, role: n === 0 ? 'publisher' : 'subscriber',
   });
   return {
-    db, analytics, accounts, create, publisher, viewer, report, space, root,
+    db, analytics, accounts, bus, create, publisher, viewer, report, space, root,
     get usage() { return usage; }, get sessions() { return sessions; },
     advance(ms: number) { now += ms; }, now: () => now,
     async account(baseline = true) { return accounts.save(undefined, { label: '公开账号 A', enabled: true, appId, appCertificate: certificate, customerId: 'test-customer', customerSecret: 'test-secret', ...(baseline ? { baseline: { at: monthBounds('2026-11')[0], remainingStandardMinutes: 10_000 } } : {}) }); },
-    restart() { usage = new AgoraUsageService(db, accounts, analytics); sessions = new SessionService(db, new AgoraService(db), new EventBusService(), analytics, usage); },
+    restart() { usage = new AgoraUsageService(db, accounts, analytics, bus); sessions = new SessionService(db, new AgoraService(db), bus, analytics, usage); },
     close() { db.onModuleDestroy(); global.fetch = realFetch; Date.now = realNow; process.chdir(previousCwd); },
   };
 }
 
-test('official buckets are independent, weighted by local mode, and reject incomplete or changed schemas', () => {
+test('official video uses fixed live coefficients; audio retains known roles and flags unknown history', () => {
   const body = official('2026-11-10', '2026-11-10', { '2026-11-10': { durationAudioAll: 100, durationVideo1080P: 100, durationVideoHdp: 100 } });
   const buckets = parseOfficialUsage(body, '2026-11-10', '2026-11-10').get('2026-11-10')!;
   const estimate = calibrateUsage(buckets, { 'audio/publisher': 60, 'audio/live': 40, 'fullHd/live': 50, 'fullHd/rtc': 50 });
-  assert.ok(Math.abs(estimate.seconds - (82.8 + 678.5)) < 1e-8);
-  assert.equal(estimate.unknownMode, false);
-  assert.equal(calibrateUsage(buckets, {}).seconds, 1000);
-  assert.equal(calibrateUsage(buckets, {}).unknownMode, true);
+  assert.ok(Math.abs(estimate.seconds - (82.8 + 457)) < 1e-8);
+  assert.equal(estimate.unknownAudio, false);
+  assert.equal(calibrateUsage(buckets, {}).seconds, 557);
+  assert.equal(calibrateUsage(buckets, {}).unknownAudio, true);
+  assert.equal(calibrateUsage({ ...buckets, audio: 0 }, {}).unknownAudio, false);
+  assert.equal(calibrateUsage(buckets, { 'audio/live': 1000 }).seconds, 557);
   body.meta.durationAudioAll.unit = 'minute';
   assert.throws(() => parseOfficialUsage(body, '2026-11-10', '2026-11-10'));
   assert.throws(() => parseOfficialUsage(official('2026-11-10', '2026-11-10'), '2026-11-10', '2026-11-11'));
@@ -74,7 +77,9 @@ test('Hong Kong month boundaries and partial baseline segments do not double-cha
   const [start, end] = monthBounds('2026-11');
   assert.equal(new Date(start).toISOString(), '2026-10-31T16:00:00.000Z');
   assert.equal(new Date(end).toISOString(), '2026-11-30T16:00:00.000Z');
-  assert.deepEqual(calibrationRange('2026-11', { at: Date.parse('2026-11-01T09:00Z'), remainingStandardMinutes: 5000, source: 'manual' }, Date.parse('2026-11-15T10:00Z')), ['2026-11-02', '2026-11-13']);
+  assert.deepEqual(calibrationRange('2026-11', Date.parse('2026-11-15T10:00Z')), ['2026-10-31', '2026-11-14']);
+  assert.equal(calibrationRange('2026-11', start), null);
+  assert.deepEqual(calibrationRange('2026-11', end + DAY_MS), ['2026-10-31', '2026-11-30']);
   assert.equal(segmentSeconds({ from: start - 1000, to: start + 1000, buckets: { 'audio/publisher': 2 } }, start, end), 1);
 });
 
@@ -144,17 +149,17 @@ test('429 respects Retry-After within the persisted automatic retry budget', asy
   } finally { f.close(); }
 });
 
-test('calibration replaces a complete UTC day and preserves the local ledger and mode-unknown marker', async () => {
+test('monthly rebuild preserves local history, flags missing audio roles, and never double-charges', async () => {
   const f = fixture();
   try {
     const account = await f.account();
     const local = { buckets: { 'audio/publisher': 10, 'fullHd/live': 10 }, segments: [{ from: Date.parse('2026-11-10T00:00Z'), to: Date.parse('2026-11-10T00:00:10Z'), buckets: { 'audio/publisher': 10, 'fullHd/live': 10 } }] };
     f.db.integrationDatabase.prepare('INSERT INTO agora_usage_daily(account_id,utc_date,local_json,local_standard_seconds) VALUES(?,?,?,?)').run(account.id, '2026-11-10', JSON.stringify(local), 55.7);
-    global.fetch = (async (url: any) => { const u = new URL(String(url)); assert.equal(u.searchParams.get('from_date'), '2026-11-01'); assert.equal(u.searchParams.get('to_date'), '2026-11-13'); return new Response(JSON.stringify(official('2026-11-01', '2026-11-13', { '2026-11-10': { durationAudioAll: 100, durationVideo1080P: 100, durationVideoHdp: 100 }, '2026-11-11': { durationVideoHd: 10 } }))); }) as any;
+    global.fetch = (async (url: any) => { const u = new URL(String(url)); assert.equal(u.searchParams.get('from_date'), '2026-10-31'); assert.equal(u.searchParams.get('to_date'), '2026-11-14'); return new Response(JSON.stringify(official('2026-10-31', '2026-11-14', { '2026-11-10': { durationAudioAll: 100, durationVideo1080P: 100, durationVideoHdp: 100 }, '2026-11-11': { durationVideoHd: 10 } }))); }) as any;
     await f.usage.sync(account.id); const first = f.usage.balance(f.accounts.get(account.id));
     await f.usage.sync(account.id); const second = f.usage.balance(f.accounts.get(account.id));
-    assert.ok(Math.abs(first.usedStandardSeconds! - 597) < 1e-8); assert.equal(second.usedStandardSeconds, first.usedStandardSeconds);
-    assert.equal(second.estimateStatus, 'unknown_mode_estimate');
+    assert.ok(Math.abs(first.usedStandardSeconds! - 577) < 1e-8); assert.equal(second.usedStandardSeconds, first.usedStandardSeconds);
+    assert.equal(second.estimateStatus, 'official_pending_verification');
     assert.equal((f.db.integrationDatabase.prepare('SELECT local_json FROM agora_usage_daily WHERE account_id=? AND utc_date=?').get(account.id, '2026-11-10') as any).local_json, JSON.stringify(local));
   } finally { f.close(); }
 });
@@ -181,7 +186,8 @@ test('account secrets stay masked; unknown baselines, live credential locks and 
     let account = await f.account(false);
     assert.equal(f.usage.balance(account).safeRemainingStandardMinutes, null);
     f.db.integrationDatabase.prepare("UPDATE agora_accounts SET sync_day='2026-11-14',sync_attempts=3 WHERE id=?").run(account.id);
-    await f.usage.runDue(); assert.equal(f.accounts.get(account.id).sync_attempts, 0);
+    await f.usage.runDue(); assert.equal(f.accounts.get(account.id).sync_attempts, 1);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).remainingStandardMinutes, 10000);
     const s = f.create(); f.sessions.startSharing(s.token, f.publisher); f.report(s.id, 0, 1, true);
     const update = { label: '更新备注', enabled: false, appId, appCertificate: '', customerId: 'test-customer', customerSecret: '' };
     account = await f.accounts.save(account.id, { ...update, baseline: { at: f.now(), remainingStandardMinutes: 5000 } });
@@ -232,5 +238,85 @@ test('different REST keys and App IDs from one vendor do not create duplicate fr
     global.fetch = (async () => new Response(JSON.stringify({ projects: [{ id: 'project-one', vendor_key: appId, status: 1 }, { id: 'project-two', vendor_key: 'c'.repeat(32), status: 1 }] }))) as any;
     await assert.rejects(f.accounts.save(undefined, { label: 'Same vendor', enabled: true, appId: 'c'.repeat(32), appCertificate: 'd'.repeat(32), customerId: 'another-key', customerSecret: 'another-secret' }), /account_already_configured/);
     assert.equal(f.accounts.all().length, 1);
+  } finally { f.close(); }
+});
+
+test('3410 manual balance becomes 2821 at official cutoff, with only the local tail deducted and immediate pushes', async () => {
+  const f = fixture();
+  try {
+    let account = await f.account();
+    const update = { label: 'A', enabled: true, appId, appCertificate: '', customerId: 'test-customer', customerSecret: '' };
+    account = await f.accounts.save(account.id, { ...update, baseline: { at: f.now(), remainingStandardMinutes: 3410 } });
+    const add = (date: string, from: number, seconds: number) => f.db.integrationDatabase.prepare('INSERT INTO agora_usage_daily(account_id,utc_date,local_json,local_standard_seconds) VALUES(?,?,?,?)').run(account.id, date,
+      JSON.stringify({ buckets: { 'audio/publisher': seconds }, segments: [{ from, to: from + seconds * 1000, buckets: { 'audio/publisher': seconds } }] }), seconds);
+    add('2026-11-14', Date.parse('2026-11-14T12:00Z'), 600);
+    add('2026-11-15', Date.parse('2026-11-15T01:00Z'), 60);
+    const s = f.create(); f.sessions.startSharing(s.token, f.publisher);
+    const pushes: string[] = []; f.bus.onSessionStateChanged(e => pushes.push(e.sessionId));
+    let correction = 0, requests = 0;
+    global.fetch = (async (url: any) => {
+      const u = new URL(String(url)); requests++;
+      assert.equal(u.searchParams.get('from_date'), '2026-10-31');
+      assert.equal(u.searchParams.get('to_date'), '2026-11-14');
+      return new Response(JSON.stringify(official('2026-10-31', '2026-11-14', { '2026-11-14': { durationVideoHd: 215370 + correction } })));
+    }) as any;
+    await f.usage.sync(account.id);
+    let snapshot = f.accounts.baselines(f.accounts.get(account.id))['2026-11'];
+    assert.equal(snapshot.remainingStandardMinutes, 2821);
+    assert.equal(snapshot.source, 'official'); assert.equal(snapshot.at, Date.parse('2026-11-15T00:00Z'));
+    assert.equal(snapshot.previous!.remainingStandardMinutes, 3410);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).remainingStandardMinutes, 2820);
+    assert.equal(f.usage.budget(s.id)!.remainingStandardMinutes, 2520);
+    assert.deepEqual(pushes, [s.id]);
+    await f.usage.sync(account.id);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).remainingStandardMinutes, 2820);
+    correction = 30; await f.usage.sync(account.id);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).remainingStandardMinutes, 2819);
+    assert.equal(requests, 3); assert.equal(pushes.length, 3);
+    assert.equal(f.accounts.get(account.id).sync_attempts, 0);
+    snapshot = f.accounts.baselines(f.accounts.get(account.id))['2026-11'];
+    assert.equal(snapshot.previous!.remainingStandardMinutes, 3410);
+    account = await f.accounts.save(account.id, { ...update, baseline: { at: Date.parse('2026-11-14T00:00Z'), remainingStandardMinutes: 4000 } });
+    assert.equal(f.usage.balance(account).remainingStandardMinutes, 3989);
+  } finally { f.close(); }
+});
+
+test('no manual baseline is required; missing dates and network/auth failures retain the successful cutoff', async () => {
+  const f = fixture();
+  try {
+    const account = await f.account(false);
+    await f.usage.sync(account.id);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).remainingStandardMinutes, 10000);
+    const saved = f.accounts.get(account.id);
+    for (const fetch of [
+      async () => new Response(JSON.stringify(official('2026-11-01', '2026-11-14'))),
+      async () => { throw new TypeError('network'); },
+      async () => new Response('', { status: 401 }),
+    ]) {
+      global.fetch = fetch as any; await f.usage.sync(account.id);
+      const failed = f.accounts.get(account.id);
+      assert.equal(failed.sync_status, 'failed');
+      assert.equal(failed.baselines_json, saved.baselines_json);
+      assert.equal(failed.last_sync_at, saved.last_sync_at);
+      assert.equal(f.usage.balance(failed).remainingStandardMinutes, 10000);
+    }
+    f.advance(Date.parse('2026-12-01T00:00:00+08:00') - f.now());
+    await f.usage.sync(account.id);
+    assert.equal(f.accounts.get(account.id).sync_status, 'waiting_complete_day');
+    assert.equal(f.accounts.baselines(f.accounts.get(account.id))['2026-11'].source, 'official');
+  } finally { f.close(); }
+});
+
+test('Hong Kong partial month day uses only local overlap and exposes the boundary verification gap', async () => {
+  const f = fixture();
+  try {
+    const account = await f.account(false), start = monthBounds('2026-11')[0];
+    const local = { buckets: { 'hd/live': 30 }, segments: [{ from: start - 10000, to: start + 20000, buckets: { 'hd/live': 30 } }] };
+    f.db.integrationDatabase.prepare('INSERT INTO agora_usage_daily(account_id,utc_date,local_json,local_standard_seconds) VALUES(?,?,?,?)').run(account.id, '2026-10-31', JSON.stringify(local), 60);
+    global.fetch = (async () => new Response(JSON.stringify(official('2026-10-31', '2026-11-14', { '2026-10-31': { durationVideoHd: 100 }, '2026-11-01': { durationVideoHd: 10 } })))) as any;
+    await f.usage.sync(account.id);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).usedStandardSeconds, 60);
+    assert.deepEqual(f.accounts.baselines(f.accounts.get(account.id))['2026-11'].issues, ['month_boundary_local_estimate']);
+    assert.equal(f.usage.balance(f.accounts.get(account.id)).estimateStatus, 'official_pending_verification');
   } finally { f.close(); }
 });

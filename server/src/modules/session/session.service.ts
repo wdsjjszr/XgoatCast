@@ -455,7 +455,7 @@ export class SessionService implements OnModuleInit {
     if (!viewers || !presence) return;
     presence.connections -= 1;
     if (presence.connections <= 0) {
-      this.usage?.disconnect(sessionId, viewerId, 'subscriber');
+      this.usage?.disconnect(sessionId, viewerId, 'subscriber', false);
       viewers.delete(viewerId);
     }
     if (viewers.size === 0) this.viewerPresenceMap.delete(sessionId);
@@ -466,6 +466,7 @@ export class SessionService implements OnModuleInit {
   }
 
   private syncViewerMetrics(session: ShareSession, viewerCount: number, joinedViewerId?: string): void {
+    if (viewerCount === session.viewerCount) return;
     this.usage?.settle(session.id);
     // 更新峰值
     if (viewerCount > session.peakViewers) {
@@ -506,7 +507,7 @@ export class SessionService implements OnModuleInit {
     // dashboard totals reasonably current.
     this.recordCurrentShareMetrics(session.id);
 
-    // 通过 EventBus 推送状态变更，SSE 控制器监听此事件推给所有客户端
+    if (this.usage?.refreshBudgets().has(session.id)) return;
     this.bus.emitSessionStateChanged({
       sessionId: session.id,
       status: session.status,

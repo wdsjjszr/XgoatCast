@@ -7,7 +7,10 @@ export type UsageTier = 'audio' | 'hd' | 'fullHd' | '2k' | '4k';
 export type UsageBuckets = Record<string, number>;
 export interface UsageSegment { from: number; to: number; buckets: UsageBuckets; }
 export interface LocalUsage { buckets: UsageBuckets; segments: UsageSegment[]; }
-export interface UsageBaseline { at: number; remainingStandardMinutes: number; source: 'manual' | 'monthly_reset'; }
+export interface UsageBaseline {
+  at: number; remainingStandardMinutes: number; source: 'manual' | 'monthly_reset' | 'official';
+  issues?: string[]; previous?: UsageBaseline; localOnly?: boolean;
+}
 export type UsageBaselines = Record<string, UsageBaseline>;
 export const TIERS: UsageTier[] = ['audio', 'hd', 'fullHd', '2k', '4k'];
 const QUALITY_TIERS: Record<string, UsageTier> = {
@@ -42,10 +45,10 @@ export function segmentSeconds(segment: UsageSegment, from: number, to: number):
   const overlap = Math.max(0, Math.min(to, segment.to) - Math.max(from, segment.from));
   return overlap && segment.to > segment.from ? standardSeconds(segment.buckets) * overlap / (segment.to - segment.from) : 0;
 }
-export function calibrationRange(month: string, baseline: UsageBaseline, now: number): [string, string] | null {
+export function calibrationRange(month: string, now: number): [string, string] | null {
   const [start, end] = monthBounds(month);
-  const from = Math.ceil(Math.max(start, baseline.at) / DAY_MS) * DAY_MS;
-  const last = Math.min(Math.floor(now / DAY_MS) * DAY_MS - 2 * DAY_MS, Math.floor(end / DAY_MS) * DAY_MS - DAY_MS);
+  const from = Math.floor(start / DAY_MS) * DAY_MS;
+  const last = Math.min(Math.floor(now / DAY_MS) * DAY_MS - DAY_MS, Math.floor((end - 1) / DAY_MS) * DAY_MS);
   return from <= last ? [utcDate(from), utcDate(last)] : null;
 }
 
@@ -105,13 +108,11 @@ export function parseOfficialUsage(body: any, from: string, to: string): Map<str
 }
 
 export function calibrateUsage(official: Record<UsageTier, number>, local: UsageBuckets) {
-  let seconds = 0, unknownMode = false;
-  for (const tier of TIERS) {
-    const entries = Object.entries(local).filter(([key]) => key.startsWith(tier + '/'));
-    const raw = entries.reduce((sum, [, value]) => sum + value, 0);
-    const coefficient = raw > 0 ? entries.reduce((sum, [key, value]) => sum + value * usageCoefficient(key), 0) / raw : usageCoefficient(tier + '/rtc');
-    if (official[tier] > 0 && raw === 0) unknownMode = true;
-    seconds += official[tier] * coefficient;
-  }
-  return { seconds, unknownMode };
+  const publisher = local['audio/publisher'] || 0, audience = local['audio/live'] || 0;
+  const consistent = publisher + audience <= official.audio + 1;
+  const knownAudience = consistent ? Math.min(audience, Math.max(0, official.audio - publisher)) : 0;
+  const unknownAudio = !consistent || official.audio - Math.min(publisher, official.audio) - knownAudience > 1;
+  let seconds = official.audio - knownAudience * (1 - getAudioCoefficient(false, false));
+  for (const tier of TIERS) if (tier !== 'audio') seconds += official[tier] * usageCoefficient(tier + '/live');
+  return { seconds, unknownAudio };
 }

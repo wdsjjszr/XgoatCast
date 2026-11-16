@@ -11,7 +11,7 @@ const source = readFileSync(join(__dirname, '../../web/src/components/AgoraBudge
 const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2021, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 const moduleObject = { exports: {} as any };
 vm.runInNewContext(code, { module: moduleObject, exports: moduleObject.exports, require });
-const render = (seconds: number | null, extra = {}) => renderToStaticMarkup(createElement(moduleObject.exports.default, { budget: {
+const render = (seconds: number | null, extra = {}, props = {}) => renderToStaticMarkup(createElement(moduleObject.exports.default, { ...props, budget: {
   agoraAccountLabel: '<公开备注>', estimatedRemainingSec: seconds, remainingStandardMinutes: 400, budgetEstimateStatus: 'local_estimate', ...extra,
 } }));
 
@@ -26,4 +26,16 @@ test('quota notice distinguishes 15/5 minute warnings, zero and unknown or idle 
   assert.match(render(600, { status: 'auto_paused', rtcUsageRate: 5 }), /预计可用约 10 分钟/);
   assert.doesNotMatch(render(null), /Infinity|NaN|无限/);
   assert.equal(render(600, { agoraAccountLabel: '' }), '');
+});
+
+test('viewer notices omit every detail line in normal and expanded layouts; publisher keeps details', () => {
+  for (const status of ['local_estimate', 'calibrated_estimate', 'official_pending_verification']) {
+    const markup = render(299, { budgetEstimateStatus: status, budgetUpdatedAt: Date.now(), usageCalibratedAt: Date.now() }, { showDetails: false });
+    assert.equal((markup.match(/<p/g) || []).length, 1);
+    assert.match(markup, /role="alert".*账号：.*约 4 分钟.*额度即将耗尽/);
+    assert.doesNotMatch(markup, /预留|校准|更新于|本地估算|待核对/);
+  }
+  assert.match(render(600), /已预留 300 标准分钟.*尚未校准/);
+  const view = readFileSync(join(__dirname, '../../web/src/pages/ViewPage.tsx'), 'utf8');
+  assert.equal((view.match(/<AgoraBudgetNotice showDetails=\{false\}/g) || []).length, 2);
 });

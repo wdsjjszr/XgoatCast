@@ -4,7 +4,7 @@ import { DatabaseService, ServerSession } from '../database/database.service';
 import { AnalyticsService } from '../analytics/analytics.service';
 import { AgoraAccount, AgoraAccountsService } from './agora-accounts.service';
 import { EventBusService } from '../events/events.service';
-import { addBuckets, agoraGet, AgoraApiError, calibrateUsage, calibrationRange, DAY_MS, hkDate, localUsage, MONTHLY_STANDARD_SECONDS, monthBounds, monthKey, parseOfficialUsage, qualityTier, SAFETY_STANDARD_SECONDS, segmentSeconds, standardSeconds, UsageBuckets, utcDate } from './agora-usage.math';
+import { addBuckets, agoraGet, AgoraApiError, calibrateUsage, calibrationRange, DAY_MS, hkDate, localUsage, MONTHLY_STANDARD_SECONDS, monthBounds, monthKey, parseOfficialUsage, qualityTier, SAFETY_STANDARD_SECONDS, segmentSeconds, standardSeconds, UsageBaseline, UsageBuckets, utcDate } from './agora-usage.math';
 
 interface RtcPresence {
   role: 'publisher' | 'subscriber'; presenceId: string; sequence: number;
@@ -123,6 +123,7 @@ export class AgoraUsageService implements OnModuleInit {
         rtcUsageRate: rate, budgetUpdatedAt: now, usageCalibratedAt: balance.usageCalibratedAt, budgetEstimateStatus: balance.estimateStatus });
     }
     for (const row of rows) this.bus?.emitSessionStateChanged({ sessionId: row.id, status: row.status, viewerCount: row.viewerCount });
+    return new Set(this.bus ? rows.map(row => row.id) : []);
   }
 
   touch(sessionId: string, now = Date.now()): Meter | undefined {
@@ -196,10 +197,10 @@ export class AgoraUsageService implements OnModuleInit {
     if (row.usageEstimateStatus === 'awaiting_media_state') this.db.updateSession(sessionId, { usageEstimateStatus: 'local_estimate' });
     if (!existing || existing.online !== body.online || existing.video !== body.video) this.refreshBudgets();
   }
-  disconnect(sessionId: string, presenceId: string, role: 'publisher' | 'subscriber') {
+  disconnect(sessionId: string, presenceId: string, role: 'publisher' | 'subscriber', refresh = true) {
     this.settle(sessionId);
     for (const client of this.meters.get(sessionId)?.clients.values() || []) if (client.role === role && client.presenceId === presenceId) client.online = false;
-    this.refreshBudgets();
+    if (refresh) this.refreshBudgets();
   }
   finish(sessionId: string) { this.settle(sessionId); this.meters.delete(sessionId); }
 
@@ -220,17 +221,17 @@ export class AgoraUsageService implements OnModuleInit {
     if (!baseline) return { month, remainingStandardMinutes: null, safeRemainingStandardMinutes: null, usedStandardSeconds: null, estimateStatus: 'baseline_required', usageCalibratedAt: account.last_sync_at };
     const [, end] = monthBounds(month);
     const rows = this.sql.prepare('SELECT * FROM agora_usage_daily WHERE account_id=? AND utc_date>=? AND utc_date<=?').all(account.id, utcDate(baseline.at), utcDate(Math.min(end - 1, now))) as DailyUsage[];
-    let used = MONTHLY_STANDARD_SECONDS - baseline.remainingStandardMinutes * 60, unknown = false, calibrated = false;
+    let used = MONTHLY_STANDARD_SECONDS - baseline.remainingStandardMinutes * 60, unknown = false, calibrated = baseline.source === 'official';
     for (const row of rows) {
       const start = Date.parse(row.utc_date), stop = start + DAY_MS;
       const local = localUsage(row.local_json);
-      if (start >= baseline.at && stop <= end && row.calibrated_standard_seconds != null) {
+      if (baseline.source !== 'official' && !baseline.localOnly && start >= baseline.at && stop <= end && row.calibrated_standard_seconds != null) {
         used += row.calibrated_standard_seconds; unknown ||= !!row.unknown_mode; calibrated = true;
       } else for (const segment of local.segments) used += segmentSeconds(segment, baseline.at, Math.min(now, end));
     }
     return { month, usedStandardSeconds: used, remainingStandardMinutes: Math.max(0, MONTHLY_STANDARD_SECONDS - used) / 60,
       safeRemainingStandardMinutes: Math.max(0, MONTHLY_STANDARD_SECONDS - used - SAFETY_STANDARD_SECONDS) / 60,
-      estimateStatus: unknown ? 'unknown_mode_estimate' : calibrated ? 'calibrated_estimate' : 'local_estimate', usageCalibratedAt: account.last_sync_at };
+      estimateStatus: baseline.issues?.length ? 'official_pending_verification' : unknown ? 'unknown_mode_estimate' : calibrated ? 'calibrated_estimate' : 'local_estimate', usageCalibratedAt: account.last_sync_at };
   }
   list(spaceId?: string) {
     this.flush();
@@ -250,30 +251,43 @@ export class AgoraUsageService implements OnModuleInit {
     try {
       this.flush();
       const baselines = this.accounts.baselines(account, now);
-      const months = [monthKey(monthBounds(monthKey(now))[0] - 1), monthKey(now)];
-      const ranges = months.flatMap(month => baselines[month] && calibrationRange(month, baselines[month], now) ? [{ month, range: calibrationRange(month, baselines[month], now)! }] : []);
-      if (!ranges.length) {
-        this.sql.prepare("UPDATE agora_accounts SET sync_status=?,sync_error='',sync_day=?,sync_attempts=?,next_sync_at=0 WHERE id=?").run(Object.keys(baselines).length ? 'waiting_complete_day' : 'baseline_required', day, attempts, id);
+      const month = monthKey(now), range = calibrationRange(month, now);
+      if (!range) {
+        this.sql.prepare("UPDATE agora_accounts SET sync_status='waiting_complete_day',sync_error='',sync_day=?,sync_attempts=?,next_sync_at=0 WHERE id=?").run(day, attempts, id);
         return;
       }
       if (automatic) this.sql.prepare('UPDATE agora_accounts SET sync_day=?,sync_attempts=?,next_sync_at=?,last_attempt_at=? WHERE id=?').run(day, attempts + 1, attempts < 2 ? now + (attempts === 0 ? 60_000 : 300_000) : 0, now, id);
-      const collected: Array<[string, ReturnType<typeof parseOfficialUsage>]> = [];
-      for (const { range } of ranges) {
-        const [from, to] = range;
-        const params = new URLSearchParams({ project_id: account.project_id, from_date: from, to_date: to, business: 'default' });
-        const response = await agoraGet('/dev/v3/usage?' + params, account.customer_id, account.customer_secret);
-        collected.push([from, parseOfficialUsage(response, from, to)]);
-      }
+      const [from, to] = range;
+      const params = new URLSearchParams({ project_id: account.project_id, from_date: from, to_date: to, business: 'default' });
+      const response = await agoraGet('/dev/v3/usage?' + params, account.customer_id, account.customer_secret);
+      const rows = parseOfficialUsage(response, from, to);
       if (this.accounts.get(id).updated_at !== account.updated_at) throw new AgoraApiError('sync_configuration_changed');
+      this.flush();
       this.sql.transaction(() => {
-        for (const [, rows] of collected) for (const [date, official] of rows) {
-          const local = this.sql.prepare('SELECT local_json FROM agora_usage_daily WHERE account_id=? AND utc_date=?').get(id, date) as any;
-          const estimate = calibrateUsage(official, localUsage(local?.local_json || '').buckets);
+        const [monthStart, monthEnd] = monthBounds(month), issues = new Set<string>();
+        let used = 0;
+        for (const [date, official] of rows) {
+          const daily = this.sql.prepare('SELECT local_json FROM agora_usage_daily WHERE account_id=? AND utc_date=?').get(id, date) as any;
+          const local = localUsage(daily?.local_json || ''), estimate = calibrateUsage(official, local.buckets);
+          const start = Date.parse(date), end = start + DAY_MS;
+          if (start < monthStart || end > monthEnd) {
+            used += local.segments.reduce((sum, segment) => sum + segmentSeconds(segment, monthStart, monthEnd), 0);
+            if (estimate.seconds > 0 || local.segments.length) issues.add('month_boundary_local_estimate');
+          } else {
+            used += estimate.seconds;
+            if (estimate.unknownAudio) issues.add('audio_roles_unverified');
+          }
           this.sql.prepare(`INSERT INTO agora_usage_daily(account_id,utc_date,official_json,calibrated_standard_seconds,calibrated_at,unknown_mode) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(account_id,utc_date) DO UPDATE SET official_json=excluded.official_json,calibrated_standard_seconds=excluded.calibrated_standard_seconds,calibrated_at=excluded.calibrated_at,unknown_mode=excluded.unknown_mode`).run(id, date, JSON.stringify(official), estimate.seconds, now, estimate.unknownMode ? 1 : 0);
+            ON CONFLICT(account_id,utc_date) DO UPDATE SET official_json=excluded.official_json,calibrated_standard_seconds=excluded.calibrated_standard_seconds,calibrated_at=excluded.calibrated_at,unknown_mode=excluded.unknown_mode`).run(id, date, JSON.stringify(official), estimate.seconds, now, estimate.unknownAudio ? 1 : 0);
         }
-        this.sql.prepare("UPDATE agora_accounts SET sync_status='success',sync_error='',last_sync_at=?,sync_day=?,sync_attempts=?,next_sync_at=0 WHERE id=?").run(now, day, automatic ? attempts + 1 : attempts, id);
+        const previous = baselines[month];
+        const baseline: UsageBaseline = { at: Math.min(monthEnd, Date.parse(to) + DAY_MS), remainingStandardMinutes: Math.max(0, MONTHLY_STANDARD_SECONDS - used) / 60,
+          source: 'official', issues: [...issues], ...(previous ? { previous: previous.source === 'official' ? previous.previous : previous } : {}) };
+        baselines[month] = baseline;
+        this.sql.prepare("UPDATE agora_accounts SET baselines_json=?,sync_status='success',sync_error='',last_sync_at=?,sync_day=?,sync_attempts=?,next_sync_at=0,updated_at=? WHERE id=?")
+          .run(JSON.stringify(baselines), now, day, automatic ? attempts + 1 : attempts, Math.max(now, account.updated_at + 1), id);
       })();
+      this.refreshBudgets();
     } catch (error) {
       const failure = error instanceof AgoraApiError ? error : new AgoraApiError('sync_failed');
       const next = automatic && failure.retryable && attempts < 2 ? now + Math.max(attempts === 0 ? 60_000 : 300_000, failure.retryAfterMs) : 0;

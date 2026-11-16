@@ -284,7 +284,7 @@ function ViewContent({ preferences, setPreferences }: {
         !expanded && 'pt-20 pb-8 px-4'
       )}>
         {!expanded && <div className="w-full max-w-6xl"><NoticeBanners /></div>}
-        {!expanded && !socket.ended && <div className="w-full max-w-6xl mb-3"><AgoraBudgetNotice budget={socket.budgetUpdatedAt ? socket : info || {}} /></div>}
+        {!expanded && !socket.ended && <div className="w-full max-w-6xl mb-3"><AgoraBudgetNotice showDetails={false} budget={socket.budgetUpdatedAt ? socket : info || {}} /></div>}
         <div
           ref={screenRef}
           onMouseMove={handleMouseMove}
@@ -352,7 +352,7 @@ function ViewContent({ preferences, setPreferences }: {
             </div>
           )}
 
-          {expanded && !socket.ended && socket.estimatedRemainingSec != null && socket.estimatedRemainingSec < 900 && <div className="absolute top-3 left-3 right-3 z-10"><AgoraBudgetNotice budget={socket} /></div>}
+          {expanded && !socket.ended && socket.estimatedRemainingSec != null && socket.estimatedRemainingSec < 900 && <div className="absolute top-3 left-3 right-3 z-10"><AgoraBudgetNotice showDetails={false} budget={socket} /></div>}
           {/* 播放器控制条 - 右下角，类似标准浏览器播放器 */}
           <div
             onClick={event => event.stopPropagation()}

@@ -132,7 +132,7 @@ export class AgoraAccountsService implements OnModuleInit {
     if (body?.baseline !== undefined) {
       const { at, remainingStandardMinutes } = body.baseline || {};
       if (!Number.isFinite(at) || at <= 0 || at > Date.now() || !Number.isFinite(remainingStandardMinutes) || remainingStandardMinutes < 0 || remainingStandardMinutes > 10_000) throw new BadRequestException('基准时间或剩余标准分钟无效');
-      requestedBaseline = { at, remainingStandardMinutes, source: 'manual' };
+      requestedBaseline = { at, remainingStandardMinutes, source: 'manual', localOnly: true };
     }
     let projectId = before?.project_id || null;
     const shared = !id && spaceId ? this.byAppId(appId) : undefined;
@@ -160,7 +160,10 @@ export class AgoraAccountsService implements OnModuleInit {
     if (before && spaceId) this.spaceAccount(spaceId, id);
     if (before && latest.updated_at !== before.updated_at) throw new ConflictException('账号已更新，请刷新后重试');
     const baselines: UsageBaselines = JSON.parse(latest?.baselines_json || '{}');
-    if (requestedBaseline) baselines[monthKey(requestedBaseline.at)] = requestedBaseline;
+    if (requestedBaseline) {
+      const month = monthKey(requestedBaseline.at);
+      baselines[month] = { ...requestedBaseline, ...(baselines[month] ? { previous: baselines[month] } : {}) };
+    }
     const accountId = id || randomUUID();
     try {
       this.sql.transaction(() => {

@@ -338,6 +338,42 @@ test('empty or ineligible enabled pools never fall back; disabled pools keep the
   } finally { f.close(); }
 });
 
+test('unique SSE presence and media changes refresh shared budgets immediately without duplicate broadcasts', async () => {
+  const f = fixture();
+  try {
+    await f.accounts.save(undefined, { ...credentials(), baseline: f.baseline() }, f.a.serverId);
+    await f.accounts.save(undefined, credentials(), f.b.serverId);
+    for (const space of [f.a, f.b]) f.controller.setAgoraAccountPool(f.params(space), true);
+    const a = f.create(), b = f.create(f.b);
+    for (const s of [a, b]) { f.share.token({ session: s }, 'publisher'); f.sessions.startSharing(s.token, publisher); }
+    const events: any[] = []; f.bus.onSessionStateChanged(e => events.push(e));
+    const viewer = '00000000-0000-4000-8000-000000000002';
+    const changes = (count: number, rate: number) => {
+      assert.equal(events.length, count);
+      if (count) assert.deepEqual(events.slice(-2).map(e => e.sessionId).sort(), [a.id, b.id].sort());
+      assert.equal(f.usage.budget(a.id)!.rtcUsageRate, rate);
+      assert.equal(f.usage.budget(b.id)!.rtcUsageRate, rate);
+    };
+    f.advance(1000); f.sessions.viewerConnected(a.id, viewer); changes(2, 0);
+    assert.equal(events[0].viewerCount, 1);
+    assert.equal(f.usage.budget(a.id)!.budgetUpdatedAt, f.now());
+    f.sessions.viewerConnected(a.id, viewer); changes(2, 0);
+    const report = (sequence: number, video: boolean) => f.usage.report(a.id, { clientId: viewer, presenceId: viewer, sequence, role: 'subscriber', uid: 123, online: true, video });
+    report(1, false); changes(4, 0.57);
+    report(2, true); changes(6, 4.57);
+    const usedBefore = f.usage.balance(f.accounts.all()[0]).usedStandardSeconds!;
+    f.advance(10000); report(3, false); changes(8, 0.57);
+    assert.ok(f.usage.balance(f.accounts.all()[0]).usedStandardSeconds! > usedBefore);
+    report(4, false); changes(8, 0.57);
+    f.sessions.viewerDisconnected(a.id, viewer); changes(8, 0.57);
+    f.sessions.viewerDisconnected(a.id, viewer); changes(10, 0);
+    assert.equal(events[8].viewerCount, 0);
+    assert.equal(f.db.getSessionById(a.id)!.viewerCount, 0);
+    f.usage.checkpoint(); changes(12, 0);
+    await f.usage.sync(f.accounts.all()[0].id); changes(14, 0);
+  } finally { f.close(); }
+});
+
 test('one cached budget uses actual video/audio load across authorized spaces and shares it via SSE and info', async () => {
   const f = fixture();
   try {
