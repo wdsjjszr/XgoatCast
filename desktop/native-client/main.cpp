@@ -231,6 +231,8 @@ std::wstring helpFor(int id){
   if(id==20||id==21)return !state.allowPreference?L"服务器未开放画面偏好":busy()?L"停止当前共享后可更换画面偏好":id==20?L"画质优先，适合文字和细节":L"帧率优先，适合游戏和动态画面";
   if(id==22)return !state.allowLowLatency?L"服务器未开放低延迟模式":busy()?L"低延迟模式需停止共享后修改":settings.lowLatency?L"低延迟已开启，点击关闭":L"开启低延迟，减少画面等待";
   if(id==30)return (settings.microphone?L"麦克风已开启，点击静音 · ":L"点击开启麦克风 · ")+microphoneName();
+  if(id==42)return L"查看被拦截的子进程，决定是否共享整棵进程树";
+  if(id==43)return L"取消本次所有进程树授权，恢复默认声音隔离";
   if(id==40&&remainingSeconds()==0&&(state.phase!=Phase::Sharing&&state.phase!=Phase::AutoPaused))return L"等待共享已超时，请从网页重新发起";
   if(id==40)return (state.phase==Phase::Sharing||state.phase==Phase::AutoPaused)||state.phase==Phase::Starting?L"停止当前共享":selected<0?L"先选择一个共享画面":busy()?L"正在处理会话，请稍候":L"按当前画面和声音设置开始共享";
   if(id>=50&&id<1000)return busy()?L"停止当前共享后可更换画质":L"仅列出此服务器允许使用的画质";
@@ -340,6 +342,9 @@ void paintStatusFooter(Graphics&g){
   float top=uiHeight()-layout::statusHeight;hairline(g,16,top,uiWidth()-16,top,ui::seam);
   bool expired=hasLaunch&&remainingSeconds()==0&&(state.phase!=Phase::Sharing&&state.phase!=Phase::AutoPaused)&&state.phase!=Phase::Starting&&state.phase!=Phase::Stopping;
   std::wstring notice;
+  const auto& audio=state.programAudio;
+  bool review=hasLaunch&&state.phase==Phase::Sharing&&audio.blocked.pid;
+  bool revoke=hasLaunch&&state.phase==Phase::Sharing&&audio.expanded;
   Color light=paper;
   if(localError){notice=localizedStatus(localMessage);light=ui::error;}
   else if(state.message==L"共享会话已结束，请从网页重新发起"){notice=state.message;light=ui::info;}
@@ -347,7 +352,8 @@ void paintStatusFooter(Graphics&g){
   else if(state.phase==Phase::Failed){notice=localizedStatus(state.message);light=ui::error;}
   else if(!localMessage.empty())notice=localizedStatus(localMessage);
   else if(hasLaunch&&state.phase==Phase::AutoPaused){notice=L"无人观看，已暂停传输";light=ui::warning;}
-  else if(hasLaunch&&state.phase==Phase::Sharing&&state.programAudioBlocked){notice=L"画面共享中 · 为避免混入其他程序，已暂停程序声音";light=ui::warning;}
+  else if(review){notice=L"已拦截程序声音："+audio.blocked.program;light=ui::warning;}
+  else if(revoke){notice=L"共享中 · 已允许子进程声音";light=ui::warning;}
   else if(hasLaunch&&state.phase==Phase::Sharing){notice=L"共享中";light=ui::success;}
   else if(hasLaunch&&state.phase==Phase::Starting)notice=L"正在启动共享…";
   else if(hasLaunch&&state.phase==Phase::Stopping)notice=L"正在停止共享…";
@@ -364,7 +370,15 @@ void paintStatusFooter(Graphics&g){
   else if(hasLaunch&&state.phase==Phase::Loading)notice=L"正在连接服务器…";
   else notice=hasLaunch?L"正在确认服务器连接…":L"等待网页唤起，尚未连接服务器";
   bool hasBudget=!state.budgetText.empty();
-  signalDot(g,28,top+(hasBudget?20:28),light);label(g,notice,RectF(44,top+10,uiWidth()-64,hasBudget?20:36),13,text);hint(9001,RectF(16,top+4,uiWidth()-32,hasBudget?26:48),notice);
+  float right=uiWidth()-16;
+  auto audioAction=[&](int id,const wchar_t* title){
+    right-=88;
+    button(g,id,RectF(right,top+(hasBudget?5:12),88,hasBudget?25:32),title);
+    right-=8;
+  };
+  if(review)audioAction(42,L"查看原因");
+  if(revoke)audioAction(43,L"恢复隔离");
+  signalDot(g,28,top+(hasBudget?20:28),light);label(g,notice,RectF(44,top+10,right-48,hasBudget?20:36),13,text);hint(9001,RectF(16,top+4,right-16,hasBudget?26:48),notice);
   if(!state.budgetText.empty()){
     Color ink=state.estimatedRemainingSec>=0&&state.estimatedRemainingSec<300?ui::error:state.estimatedRemainingSec>=0&&state.estimatedRemainingSec<900?ui::warning:muted;
     label(g,L"账号："+state.agoraAccountLabel,RectF(20,top+32,144,20),12,muted);
@@ -603,8 +617,39 @@ void receive(const std::wstring& uri){
   if(serverMonitor)serverMonitor->watch("");
   launch=next;hasLaunch=true;liveFrame.reset();settings.screens=true;settings.included.clear();settings.microphone=false;resize();act(33);selected=-1;sourcePreview=false;page=0;localMessage.clear();localError=false;state=Snapshot{};state.phase=Phase::Loading;syncLayout();session->launch(next,settings);show();
 }
+bool confirmAudioTree(const AudioTree& tree,int testChoice=0){
+  std::wstring message=tree.program+L".exe 启动的 "+tree.child+L".exe 等子进程不在已选范围内。";
+  if(tree.started)message+=L"\n\n允许后，观众也会听到这个进程现在和随后启动的所有子进程，包括浏览器或语音软件。取消勾选、停止共享或退出该进程后，授权失效。";
+  else message+=L"\n\n无法确认主进程身份。请关闭不需要的子程序，或在声音列表中单独勾选需要共享的程序。";
+  TASKDIALOG_BUTTON buttons[]={{1001,L"保持隔离"},{1002,L"本次允许整棵进程树"}};
+  TASKDIALOGCONFIG config{};config.cbSize=sizeof(config);config.hwndParent=window;
+  config.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
+  config.pszWindowTitle=L"XgoatCast · 程序声音";config.pszMainIcon=TD_WARNING_ICON;
+  config.pszMainInstruction=tree.started?L"同时共享所有子进程的声音？":L"已暂停此程序的声音";
+  config.pszContent=message.c_str();config.cButtons=tree.started?2:1;config.pButtons=buttons;config.nDefaultButton=1001;
+  if(testChoice){
+    config.lpCallbackData=testChoice;
+    config.pfCallback=[](HWND h,UINT message,WPARAM,LPARAM,LONG_PTR choice)->HRESULT{
+      if(message==TDN_CREATED)PostMessageW(h,TDM_CLICK_BUTTON,choice,0);return S_OK;
+    };
+  }
+  int choice=0;check(TaskDialogIndirect(&config,&choice,nullptr,nullptr),"无法显示程序声音确认");
+  return choice==1002;
+}
 void act(int id){
   if(id!=33){localMessage.clear();localError=false;}
+  if(id==42&&state.phase==Phase::Sharing&&state.programAudio.blocked.pid){
+    auto tree=state.programAudio.blocked;
+    cancelInput();
+    if(confirmAudioTree(tree,previewMode?1001:0)&&session){
+      if(session->allowAudioTree(tree)){state.programAudio.blocked={};state.programAudio.expanded=true;}
+      else localMessage=L"进程已变化，请重新确认";
+    }
+  }
+  if(id==43&&state.phase==Phase::Sharing){
+    if(session)session->restrictAudioTrees();
+    state.programAudio.expanded=false;cancelInput();
+  }
   if(id==1){ShowWindow(window,SW_MINIMIZE);return;}
   if(id==2){ShowWindow(window,SW_HIDE);return;}
   if(id==5)ShellExecuteW(window,L"open",L"https://cast.xgoat.top",nullptr,nullptr,SW_SHOWNORMAL);
@@ -834,9 +879,21 @@ void uiSelfTest(const std::wstring&output){
   auto audioRow=std::find_if(hits.begin(),hits.end(),[](const Hit&h){return h.id==20000;});require(audioRow!=hits.end()&&audioRow->rect.X>=712&&audioRow->rect.GetRight()<=976,"Sound panel is not an independent column");
   if(supportsProcessAudio()){auto app=pointFor(20000);bool wasOn=settings.included.count(audioNames[0])!=0;wndProc(window,WM_LBUTTONDOWN,0,app);wndProc(window,WM_LBUTTONUP,0,app);require((settings.included.count(audioNames[0])!=0)!=wasOn,"Setup app sound click did not toggle");if(wasOn)settings.included.insert(audioNames[0]);else settings.included.erase(audioNames[0]);}
   state.phase=Phase::Sharing;state.idleSeconds=-1;state.noViewerSeconds=93;state.autoPause=true;state.observedAt=GetTickCount64();liveFrame=syntheticPreview();syncLayout();
-  state.programAudioBlocked=true;capturePreview(output+L".audio-blocked.png");
-  require(std::any_of(textRuns.begin(),textRuns.end(),[](const TextRun&r){return r.value.find(L"已暂停程序声音")!=std::wstring::npos;}),"Missing blocked program sound warning");
-  state.programAudioBlocked=false;
+  state.programAudio.blocked={123,456,L"OrbitMock",L"ExternalHelper",L"orbitmock"};
+  capturePreview(output+L".audio-blocked.png");
+  require(std::any_of(textRuns.begin(),textRuns.end(),[](const TextRun&r){return r.value.find(L"已拦截程序声音")!=std::wstring::npos;}),"Missing blocked program sound warning");
+  auto review=pointFor(42);wndProc(window,WM_LBUTTONDOWN,0,review);wndProc(window,WM_LBUTTONUP,0,review);
+  require(!state.programAudio.expanded&&state.programAudio.blocked.pid,"Cancel changed audio scope");
+  require(confirmAudioTree(state.programAudio.blocked,1002),"Audio consent button unavailable");
+  state.programAudio.expanded=true;
+  state.agoraAccountLabel=L"联调账号";state.budgetText=L"按当前负载预计可用约 30 分钟";
+  capturePreview(output+L".audio-mixed.png");
+  pointFor(42);pointFor(43);
+  state.programAudio.blocked={};
+  capturePreview(output+L".audio-expanded.png");
+  auto revoke=pointFor(43);wndProc(window,WM_LBUTTONDOWN,0,revoke);wndProc(window,WM_LBUTTONUP,0,revoke);
+  require(!state.programAudio.expanded,"Failed to revoke tree sharing");
+  state.agoraAccountLabel.clear();state.budgetText.clear();
   require(uiWidth()==560&&uiHeight()==480,"Compact dimensions incorrect");capturePreview(output+L".compact.png");
   require(std::none_of(hits.begin(),hits.end(),[](const Hit&h){return h.id==7||h.id==45||h.id==22||(h.id>=50&&h.id<20000);}),"Collapsed controller retained video settings controls");
   require(std::any_of(hits.begin(),hits.end(),[](const Hit&h){return h.id==30;}),"Compact microphone missing");
@@ -933,7 +990,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
       std::ofstream output{std::filesystem::path(audioOutput),std::ios::binary};if(!output)throw std::runtime_error("无法写入测试结果");
       std::string failure;Audio test;if(config.contains("included")){std::set<std::wstring> names;for(auto&n:config["included"])names.insert(stem(wide(n.get<std::string>())));test.include(names);}test.start(excluded,[&](const short*pcm){output.write(reinterpret_cast<const char*>(pcm),1920);},[&](std::string error){failure=error;},pids);
       int duration=std::clamp(config.value("captureMs",3200),2000,10000);
-      if(config.value("toggleOff",false)){Sleep(1500);test.include({});Sleep(duration-1500);}
+      if(config.value("testTreeConsent",false)){
+        Sleep(1000);
+        auto tree=test.status().blocked;
+        auto stale=tree;stale.started++;
+        if(!pids.count(tree.pid)||test.allowTree(stale)||!test.allowTree(tree))throw std::runtime_error("Tree consent failed");
+        Sleep(1800);test.restrictTrees();Sleep(1400);
+        if(!test.status().blocked.pid)throw std::runtime_error("Tree isolation not restored");
+      }
+      else if(config.value("toggleOff",false)){Sleep(1500);test.include({});Sleep(duration-1500);}
       else if(config.value("toggleOn",false)){Sleep(1000);std::set<std::wstring> names;for(auto&n:config.at("includedAfter"))names.insert(stem(wide(n.get<std::string>())));test.include(names);Sleep(duration-1000);}
       else Sleep(duration);test.stop();output.close();if(!failure.empty())throw std::runtime_error(failure);return 0;
     }

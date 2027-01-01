@@ -299,7 +299,7 @@ struct Session::Impl : IRtcEngineEventHandler {
   explicit Impl(HWND h):notify(h){worker=std::thread([this]{run();});}
   ~Impl(){cancel=true;quit=true;changed.notify_all();if(worker.joinable())worker.join();}
   void update(Phase p,std::wstring message){ {std::lock_guard<std::mutex> guard(lock);state.phase=p;state.message=std::move(message);}PostMessageW(notify,WM_STATE,0,0);}
-  Snapshot snapshot(){std::lock_guard<std::mutex> guard(lock);state.programAudioBlocked=audio.isBlocked();return state;}
+  Snapshot snapshot(){std::lock_guard<std::mutex> guard(lock);state.programAudio=audio.status();return state;}
   void enqueue(std::function<void()> fn){{std::lock_guard<std::mutex> guard(queueLock);commands.push_back(std::move(fn));}changed.notify_all();}
   void fail(std::string message){std::lock_guard<std::mutex> guard(errorLock);if(failure.empty())failure=std::move(message);}
   void ensure(){if(cancel||quit)throw std::runtime_error("共享已取消");std::lock_guard<std::mutex> guard(errorLock);if(!failure.empty())throw std::runtime_error(failure);}
@@ -313,7 +313,7 @@ struct Session::Impl : IRtcEngineEventHandler {
     if(source==VIDEO_SOURCE_SCREEN_PRIMARY&&(status==LOCAL_VIDEO_STREAM_STATE_FAILED||reason==LOCAL_VIDEO_STREAM_REASON_SCREEN_CAPTURE_WINDOW_CLOSED))fail("共享窗口已关闭或采集不可用");
   }
   void onConnectionStateChanged(CONNECTION_STATE_TYPE status,CONNECTION_CHANGED_REASON_TYPE) override{if(status==CONNECTION_STATE_FAILED)fail("声网连接已断开");}
-  void destroy(){screenPreview.enable(false);audio.stop();if(engine){if(media)media->registerVideoFrameObserver(nullptr);engine->stopScreenCapture();engine->leaveChannel();if(media&&track!=0xffffffff)media->destroyCustomAudioTrack(track);if(media){media->release();media=nullptr;}engine->release();engine=nullptr;}track=0xffffffff;joined=false;appId.clear();}
+  void destroy(){screenPreview.enable(false);audio.stop();audio.restrictTrees();if(engine){if(media)media->registerVideoFrameObserver(nullptr);engine->stopScreenCapture();engine->leaveChannel();if(media&&track!=0xffffffff)media->destroyCustomAudioTrack(track);if(media){media->release();media=nullptr;}engine->release();engine=nullptr;}track=0xffffffff;joined=false;appId.clear();}
   void reportRtc(bool online){
     if(rtcClientId.empty())return;
     Json body{{"eventType","rtc_state"},{"role","publisher"},{"clientId",rtcClientId},{"presenceId",current.clientId},{"uid",1},{"sequence",++usageSequence},{"online",online},{"video",false}};
@@ -477,6 +477,8 @@ struct Session::Impl : IRtcEngineEventHandler {
 };
 Session::Session(HWND h):impl(std::make_unique<Impl>(h)){}
 Session::~Session()=default;
+bool Session::allowAudioTree(const AudioTree& tree){return impl->audio.allowTree(tree);}
+void Session::restrictAudioTrees(){impl->audio.restrictTrees();}
 void Session::launch(Launch l,Settings settings){impl->cancel=false;impl->enqueue([p=impl.get(),l,settings]{p->microphoneDevice=settings.microphoneDevice;p->load(l);});}
 void Session::refresh(){impl->enqueue([p=impl.get()]{if(!p->current.server.empty()&&!p->streaming)p->sources();});}
 void Session::start(Source s,Settings settings){impl->cancel=false;impl->enqueue([p=impl.get(),s=std::move(s),settings]{p->begin(s,settings);});}

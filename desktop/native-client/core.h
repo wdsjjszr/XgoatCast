@@ -74,6 +74,15 @@ struct Process { DWORD pid, parent; std::wstring name; std::wstring path; };
 std::map<DWORD, Process> processes();
 std::vector<Process> audioApps(bool groupComponents=false);
 std::set<DWORD> selectAudio(const std::vector<Process>& apps, const std::map<DWORD,Process>& all, const std::set<std::wstring>& excluded, DWORD owner);
+struct AudioTree {
+  DWORD pid=0;
+  ULONGLONG started=0;
+  std::wstring program, child, selection;
+};
+struct AudioStatus {
+  AudioTree blocked;
+  bool expanded=false;
+};
 class Audio {
  public:
   Audio() = default;
@@ -81,12 +90,16 @@ class Audio {
   void start(std::set<std::wstring> excluded, std::function<void(const short*)> packet, std::function<void(std::string)> failure, std::set<DWORD> testPids = {});
   void stop();
   void include(std::set<std::wstring> names);
-  bool isBlocked() const { return blocked.load(); }
+  AudioStatus status();
+  bool allowTree(const AudioTree& tree);
+  void restrictTrees();
  private:
   std::mutex policyLock;
   std::set<std::wstring> included;
   bool inclusionMode=false;
-  std::atomic<bool> running{false},blocked{false};
+  AudioStatus current;
+  std::map<DWORD,AudioTree> approved;
+  std::atomic<bool> running{false};
   std::thread thread;
 };
 struct Source { int64_t id; bool screen; std::wstring name; std::vector<unsigned char> image; int width=0,height=0; };
@@ -99,7 +112,8 @@ struct Snapshot {
   Phase phase = Phase::Idle;
   std::wstring message = L"从网页进入共享，无需登录";
   int viewers=0, idleSeconds=-1, stoppedSeconds=-1, noViewerSeconds=-1;
-  bool autoPause=false, programAudioBlocked=false;
+  bool autoPause=false;
+  AudioStatus programAudio;
   ULONGLONG observedAt=0,serverObservedAt=0;
   std::wstring room;
   std::wstring agoraAccountLabel, budgetText, budgetDetail;
@@ -120,6 +134,8 @@ class Session {
   Snapshot snapshot();
   std::shared_ptr<const PreviewFrame> preview();
   void updateAudio(Settings settings);
+  bool allowAudioTree(const AudioTree& tree);
+  void restrictAudioTrees();
   void refreshMicrophones();
   void selectMicrophone(std::string id);
   Microphones microphones();

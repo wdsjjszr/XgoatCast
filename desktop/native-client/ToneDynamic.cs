@@ -10,8 +10,8 @@ class ToneDynamic {
         double hz = double.Parse(args[0], System.Globalization.CultureInfo.InvariantCulture);
         Process child = null;
         Thread starter = null;
-        if (args.Length > 2 && args[2] == "silent") {
-            child = Process.Start(new ProcessStartInfo(args[1], "silent") {
+        if (args.Length > 2) {
+            child = Process.Start(new ProcessStartInfo(args[1], args[2] == "silent" ? "silent" : "880") {
                 UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
             });
             if (child.StandardOutput.ReadLine() != "ready") throw new Exception("Helper failed to start");
