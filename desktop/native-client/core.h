@@ -81,11 +81,12 @@ class Audio {
   void start(std::set<std::wstring> excluded, std::function<void(const short*)> packet, std::function<void(std::string)> failure, std::set<DWORD> testPids = {});
   void stop();
   void include(std::set<std::wstring> names);
+  bool isBlocked() const { return blocked.load(); }
  private:
   std::mutex policyLock;
   std::set<std::wstring> included;
   bool inclusionMode=false;
-  std::atomic<bool> running{false};
+  std::atomic<bool> running{false},blocked{false};
   std::thread thread;
 };
 struct Source { int64_t id; bool screen; std::wstring name; std::vector<unsigned char> image; int width=0,height=0; };
@@ -98,7 +99,7 @@ struct Snapshot {
   Phase phase = Phase::Idle;
   std::wstring message = L"从网页进入共享，无需登录";
   int viewers=0, idleSeconds=-1, stoppedSeconds=-1, noViewerSeconds=-1;
-  bool autoPause=false;
+  bool autoPause=false, programAudioBlocked=false;
   ULONGLONG observedAt=0,serverObservedAt=0;
   std::wstring room;
   std::wstring agoraAccountLabel, budgetText, budgetDetail;

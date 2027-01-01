@@ -1,4 +1,4 @@
-// Dedicated fixture only: a parent tone and a late child with a different executable name.
+// Dedicated fixture only: a parent tone with a silent startup helper or a late tone.
 using System;
 using System.IO;
 using System.Media;
@@ -6,10 +6,16 @@ using System.Diagnostics;
 using System.Threading;
 class ToneDynamic {
     static void Main(string[] args) {
+        if (args[0] == "silent") { Console.WriteLine("ready"); Console.ReadLine(); return; }
         double hz = double.Parse(args[0], System.Globalization.CultureInfo.InvariantCulture);
         Process child = null;
         Thread starter = null;
-        if (args.Length > 1) {
+        if (args.Length > 2 && args[2] == "silent") {
+            child = Process.Start(new ProcessStartInfo(args[1], "silent") {
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true
+            });
+            if (child.StandardOutput.ReadLine() != "ready") throw new Exception("Helper failed to start");
+        } else if (args.Length > 1) {
             starter = new Thread(() => {
                 Thread.Sleep(2500);
                 child = Process.Start(new ProcessStartInfo(args[1], "880") {

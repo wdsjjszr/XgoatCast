@@ -51,9 +51,7 @@ static bool descendant(DWORD pid,DWORD ancestor,const std::map<DWORD,Process>& a
   std::set<DWORD> seen;
   while(pid && seen.insert(pid).second) {if(pid==ancestor)return true;auto it=all.find(pid);if(it==all.end())break;pid=it->second.parent;}return false;
 }
-std::set<DWORD> selectAudio(const std::vector<Process>& apps,const std::map<DWORD,Process>& all,const std::set<std::wstring>& excluded,DWORD owner) {
-  std::set<DWORD> blocked{owner};
-  for(auto&[id,p]:all)if(excluded.count(stem(p.name)))blocked.insert(id);
+static std::set<DWORD> safeRoots(const std::vector<Process>& apps,const std::map<DWORD,Process>& all,const std::set<DWORD>& blocked) {
   std::set<DWORD> safe,result;
   for(auto&p:apps)if(all.count(p.pid)) {
     bool allowed=true;
@@ -62,6 +60,11 @@ std::set<DWORD> selectAudio(const std::vector<Process>& apps,const std::map<DWOR
   }
   for(auto id:safe){bool nested=false;for(auto other:safe)if(id!=other&&descendant(id,other,all)){nested=true;break;}if(!nested)result.insert(id);}
   return result;
+}
+std::set<DWORD> selectAudio(const std::vector<Process>& apps,const std::map<DWORD,Process>& all,const std::set<std::wstring>& excluded,DWORD owner) {
+  std::set<DWORD> blocked{owner};
+  for(auto&[id,p]:all)if(excluded.count(stem(p.name)))blocked.insert(id);
+  return safeRoots(apps,all,blocked);
 }
 bool systemConsole(const Process& p){
   if(stem(p.name)!=L"conhost")return false;
@@ -76,35 +79,64 @@ std::wstring processPath(const Process&p){
   wchar_t path[32768];DWORD length=32768;bool ok=QueryFullProcessImageNameW(handle,0,path,&length)!=FALSE;CloseHandle(handle);
   return ok?lower(std::wstring(path,length)):std::wstring();
 }
-std::set<DWORD> includedComponents(const std::map<DWORD,Process>& all,const std::set<std::wstring>& included){
-  std::set<DWORD> result;
-  if(!included.count(L"qqmusic"))return result;
-  for(auto&[pid,root]:all)if(stem(root.name)==L"qqmusic"){
-    auto path=processPath(root);auto slash=path.find_last_of(L"\\");if(slash==path.npos)continue;auto folder=path.substr(0,slash+1);
-    // QQ Music ships browsers, cloud and audio helpers with separate executable names.
-    // Only descendants installed under this exact QQMusic folder inherit its toggle.
-    if(folder.size()<9||folder.substr(folder.size()-9)!=L"\\qqmusic\\")continue;
+static std::wstring pbzFolder(const std::wstring& path){
+  const std::wstring marker=L"\\pbz\\";
+  auto at=path.rfind(marker);
+  if(at==path.npos)return {};
+  auto relative=path.substr(at+marker.size());
+  if(relative!=L"platform\\steam\\pbz.exe"&&relative!=L"steam\\pbz.exe")return {};
+  return path.substr(0,at+marker.size());
+}
+// Component PID -> owning program PID. UI grouping and loopback must agree.
+static std::map<DWORD,DWORD> includedComponents(const std::map<DWORD,Process>& all,const std::set<std::wstring>& included){
+  std::map<DWORD,DWORD> result;
+  if(!included.count(L"qqmusic")&&!included.count(L"pbz"))return result;
+  for(auto&[pid,root]:all){
+    auto name=stem(root.name);
+    if((name!=L"qqmusic"&&name!=L"pbz")||!included.count(name))continue;
+    auto path=processPath(root);
+    std::wstring folder;
+    if(name==L"pbz")folder=pbzFolder(path);
+    else{
+      folder=path.substr(0,path.find_last_of(L"\\")+1);
+      if(folder.size()<9||folder.substr(folder.size()-9)!=L"\\qqmusic\\")continue;
+    }
+    if(folder.empty())continue;
     for(auto&[childPid,child]:all)if(childPid!=pid&&descendant(childPid,pid,all)){
-      auto childPath=processPath(child);if(!childPath.empty()&&childPath.compare(0,folder.size(),folder)==0)result.insert(childPid);
+      auto childPath=processPath(child);
+      if(childPath.compare(0,folder.size(),folder)!=0)continue;
+      if(name==L"pbz"){
+        static const std::set<std::wstring> helpers{
+          L"projectpbz\\binaries\\win64\\crashpad_handler.exe",L"engine\\binaries\\win64\\epicwebhelper.exe",
+          L"projectpbz\\binaries\\win64\\checkenv.exe",L"projectpbz\\binaries\\win64\\8za_v2.exe"
+        };
+        if(!helpers.count(childPath.substr(folder.size())))continue;
+      }
+      auto [it,inserted]=result.emplace(childPid,pid);
+      if(!inserted&&descendant(pid,it->second,all))it->second=pid;
     }
   }
   return result;
 }
 static std::vector<Process> groupAudioApps(const std::vector<Process>& apps,const std::map<DWORD,Process>& all){
-  auto components=includedComponents(all,{L"qqmusic"});std::map<DWORD,Process> groups;
+  auto components=includedComponents(all,{L"qqmusic",L"pbz"});std::map<DWORD,Process> groups;
   for(auto p:apps){
-    if(components.count(p.pid))for(auto&[pid,root]:all)if(stem(root.name)==L"qqmusic"&&descendant(p.pid,pid,all)){p=root;break;}
+    auto component=components.find(p.pid);
+    if(component!=components.end())p=all.at(component->second);
     groups.emplace(p.pid,std::move(p));
   }
   std::vector<Process> result;for(auto&[pid,p]:groups)result.push_back(p);return result;
 }
-std::set<DWORD> selectIncludedAudio(const std::vector<Process>& apps,const std::map<DWORD,Process>& all,const std::set<std::wstring>& included,DWORD owner){
-  std::vector<Process> selected;std::set<std::wstring> blocked;auto components=includedComponents(all,included);
-  for(auto&p:apps)if(included.count(stem(p.name))||components.count(p.pid))selected.push_back(p);
+std::set<DWORD> selectIncludedAudio(const std::vector<Process>& apps,const std::map<DWORD,Process>& all,const std::set<std::wstring>& included,DWORD owner,bool* filtered=nullptr){
+  std::vector<Process> selected;std::set<DWORD> blocked{owner};auto components=includedComponents(all,included);
+  for(auto&p:apps)if(all.count(p.pid)&&stem(all.at(p.pid).name)==stem(p.name)&&
+      (included.count(stem(p.name))||components.count(p.pid)))selected.push_back(p);
   // Capture includes descendants: reject trees containing an unselected process.
   for(auto&[pid,p]:all)if(!included.count(stem(p.name))&&!components.count(pid)&&!systemConsole(p))for(auto&candidate:selected)
-    if(descendant(pid,candidate.pid,all))blocked.insert(stem(p.name));
-  return selectAudio(selected,all,blocked,owner);
+    if(descendant(pid,candidate.pid,all))blocked.insert(pid);
+  auto roots=safeRoots(selected,all,blocked);
+  if(filtered)*filtered=!selected.empty()&&roots.empty();
+  return roots;
 }
 class Activation final : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,IActivateAudioInterfaceCompletionHandler,Microsoft::WRL::FtmBase> {
  public:
@@ -178,8 +210,13 @@ void Audio::start(std::set<std::wstring> excluded,std::function<void(const short
         if(now>=refresh) {
           auto all=processes();auto apps=audioApps();
           if(!testPids.empty())apps.erase(std::remove_if(apps.begin(),apps.end(),[&](const Process&p){return !testPids.count(p.pid);}),apps.end());
-          auto roots=selectAudio(apps,all,excluded,GetCurrentProcessId());
-          {std::lock_guard<std::mutex> guard(policyLock);if(inclusionMode)roots=selectIncludedAudio(apps,all,included,GetCurrentProcessId());}
+          std::set<DWORD> roots;
+          bool filtered=false;
+          {std::lock_guard<std::mutex> guard(policyLock);
+            roots=inclusionMode?selectIncludedAudio(apps,all,included,GetCurrentProcessId(),&filtered)
+                               :selectAudio(apps,all,excluded,GetCurrentProcessId());
+          }
+          blocked=filtered;
           for(auto it=captures.begin();it!=captures.end();)if(!roots.count(it->first))it=captures.erase(it);else ++it;
           for(auto pid:roots)if(!captures.count(pid)){if(!running)break;captures.emplace(pid,std::make_unique<Capture>(pid));}
           if(!announced){announced=true;ready->set_value();}
@@ -201,7 +238,7 @@ void Audio::start(std::set<std::wstring> excluded,std::function<void(const short
   try{future.get();}catch(...){stop();throw;}
 }
 void Audio::include(std::set<std::wstring> names){std::lock_guard<std::mutex> guard(policyLock);included=std::move(names);inclusionMode=true;}
-void Audio::stop(){running=false;if(thread.joinable())thread.join();}
+void Audio::stop(){running=false;if(thread.joinable())thread.join();blocked=false;}
 void policyTests() {
   std::map<DWORD,Process> tree{{100,{100,0,L"explorer"}},{101,{101,100,L"KOOK.exe"}},{102,{102,101,L"helper"}},{103,{103,100,L"heyboxchat"}},{104,{104,100,L"game"}},{105,{105,104,L"renderer"}},{106,{106,100,L"XgoatCast"}}};
   std::vector<Process> apps;for(auto&[id,p]:tree)apps.push_back(p);
@@ -209,6 +246,36 @@ void policyTests() {
   if(selectIncludedAudio(apps,tree,{L"game",L"renderer"},106)!=std::set<DWORD>{104})throw std::runtime_error("点选程序测试失败");
   if(!selectIncludedAudio(apps,tree,{L"game"},106).empty())throw std::runtime_error("未选子进程隔离测试失败");
   if(!selectIncludedAudio(apps,tree,{L"xgoatcast"},106).empty())throw std::runtime_error("本程序隔离测试失败");
+  {
+    std::map<DWORD,Process> game{
+      {301,{301,0,L"pbz",L"D:\\Library\\PBZ\\steam\\PBZ.exe"}},
+      {302,{302,301,L"pbz",L"D:\\Library\\PBZ\\platform\\steam\\PBZ.exe"}},
+      {303,{303,302,L"crashpad_handler",L"D:\\Library\\PBZ\\ProjectPBZ\\Binaries\\Win64\\crashpad_handler.exe"}},
+      {304,{304,302,L"epicwebhelper",L"D:\\Library\\PBZ\\Engine\\Binaries\\Win64\\EpicWebHelper.exe"}}
+    };
+    auto require=[&](std::vector<Process> active,std::set<DWORD> expected,bool warning){
+      bool filtered=false;
+      auto roots=selectIncludedAudio(active,game,{L"pbz"},999,&filtered);
+      if(roots!=expected||filtered!=warning)throw std::runtime_error("PBZ audio isolation failed");
+    };
+    require({},{},false);
+    require({game.at(302)},{302},false);
+    require({game.at(302),game.at(304)},{302},false);
+    require({game.at(304)},{304},false);
+    auto grouped=groupAudioApps({game.at(302),game.at(304)},game);
+    if(grouped.size()!=1||grouped.front().pid!=302)
+      throw std::runtime_error("PBZ audio grouping failed");
+    game[305]={305,304,L"heyboxchat",L"D:\\Library\\PBZ\\tools\\HeyBoxChat.exe"};
+    require({game.at(302),game.at(305)},{},true);
+    game.erase(305);
+    game[306]={306,0,L"pbz",L"E:\\PBZ\\platform\\steam\\PBZ.exe"};
+    game[307]={307,306,L"crashpad_handler",L"E:\\Other\\crashpad_handler.exe"};
+    require({game.at(302),game.at(306)},{302},false); // A namesake in another tree must not veto 303.
+    game[303].path=L"D:\\Other\\PBZ\\ProjectPBZ\\Binaries\\Win64\\crashpad_handler.exe";
+    require({game.at(302)},{},true);
+    game[303].parent=0;
+    require({game.at(302),game.at(303)},{302},false);
+  }
   {
     std::map<DWORD,Process> music{{201,{201,0,L"qqmusic",L"C:\\Program Files\\Tencent\\QQMusic\\QQMusic.exe"}}};
     auto require=[&](std::vector<Process> active,std::set<std::wstring> names,std::set<DWORD> expected){if(selectIncludedAudio(active,music,names,999)!=expected)throw std::runtime_error("QQ Music dynamic component policy failed");};

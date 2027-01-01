@@ -347,6 +347,7 @@ void paintStatusFooter(Graphics&g){
   else if(state.phase==Phase::Failed){notice=localizedStatus(state.message);light=ui::error;}
   else if(!localMessage.empty())notice=localizedStatus(localMessage);
   else if(hasLaunch&&state.phase==Phase::AutoPaused){notice=L"无人观看，已暂停传输";light=ui::warning;}
+  else if(hasLaunch&&state.phase==Phase::Sharing&&state.programAudioBlocked){notice=L"画面共享中 · 为避免混入其他程序，已暂停程序声音";light=ui::warning;}
   else if(hasLaunch&&state.phase==Phase::Sharing){notice=L"共享中";light=ui::success;}
   else if(hasLaunch&&state.phase==Phase::Starting)notice=L"正在启动共享…";
   else if(hasLaunch&&state.phase==Phase::Stopping)notice=L"正在停止共享…";
@@ -833,6 +834,9 @@ void uiSelfTest(const std::wstring&output){
   auto audioRow=std::find_if(hits.begin(),hits.end(),[](const Hit&h){return h.id==20000;});require(audioRow!=hits.end()&&audioRow->rect.X>=712&&audioRow->rect.GetRight()<=976,"Sound panel is not an independent column");
   if(supportsProcessAudio()){auto app=pointFor(20000);bool wasOn=settings.included.count(audioNames[0])!=0;wndProc(window,WM_LBUTTONDOWN,0,app);wndProc(window,WM_LBUTTONUP,0,app);require((settings.included.count(audioNames[0])!=0)!=wasOn,"Setup app sound click did not toggle");if(wasOn)settings.included.insert(audioNames[0]);else settings.included.erase(audioNames[0]);}
   state.phase=Phase::Sharing;state.idleSeconds=-1;state.noViewerSeconds=93;state.autoPause=true;state.observedAt=GetTickCount64();liveFrame=syntheticPreview();syncLayout();
+  state.programAudioBlocked=true;capturePreview(output+L".audio-blocked.png");
+  require(std::any_of(textRuns.begin(),textRuns.end(),[](const TextRun&r){return r.value.find(L"已暂停程序声音")!=std::wstring::npos;}),"Missing blocked program sound warning");
+  state.programAudioBlocked=false;
   require(uiWidth()==560&&uiHeight()==480,"Compact dimensions incorrect");capturePreview(output+L".compact.png");
   require(std::none_of(hits.begin(),hits.end(),[](const Hit&h){return h.id==7||h.id==45||h.id==22||(h.id>=50&&h.id<20000);}),"Collapsed controller retained video settings controls");
   require(std::any_of(hits.begin(),hits.end(),[](const Hit&h){return h.id==30;}),"Compact microphone missing");

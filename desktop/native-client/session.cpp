@@ -299,7 +299,7 @@ struct Session::Impl : IRtcEngineEventHandler {
   explicit Impl(HWND h):notify(h){worker=std::thread([this]{run();});}
   ~Impl(){cancel=true;quit=true;changed.notify_all();if(worker.joinable())worker.join();}
   void update(Phase p,std::wstring message){ {std::lock_guard<std::mutex> guard(lock);state.phase=p;state.message=std::move(message);}PostMessageW(notify,WM_STATE,0,0);}
-  Snapshot snapshot(){std::lock_guard<std::mutex> guard(lock);return state;}
+  Snapshot snapshot(){std::lock_guard<std::mutex> guard(lock);state.programAudioBlocked=audio.isBlocked();return state;}
   void enqueue(std::function<void()> fn){{std::lock_guard<std::mutex> guard(queueLock);commands.push_back(std::move(fn));}changed.notify_all();}
   void fail(std::string message){std::lock_guard<std::mutex> guard(errorLock);if(failure.empty())failure=std::move(message);}
   void ensure(){if(cancel||quit)throw std::runtime_error("共享已取消");std::lock_guard<std::mutex> guard(errorLock);if(!failure.empty())throw std::runtime_error(failure);}
