@@ -59,19 +59,30 @@ Launch parseLaunch(const std::wstring& input){
   if(fields.count("quality"))l.quality=fields["quality"];if(!qualities.count(l.quality))throw std::runtime_error("不支持的画质");
   l.lowLatency=fields["lowLatency"]=="1";l.detail=fields["optimizationMode"]=="detail";return l;
 }
-struct Internet {HINTERNET h=nullptr;explicit Internet(HINTERNET v):h(v){if(!h)throw std::runtime_error("无法连接共享服务器");}~Internet(){WinHttpCloseHandle(h);}operator HINTERNET()const{return h;}};
+struct RequestError : std::runtime_error {
+  DWORD winhttp,http;
+  RequestError(DWORD code,const char* message,DWORD status=0)
+    :std::runtime_error(message),winhttp(code),http(status){}
+  bool transient() const {
+    if(http)return http==408||http==429||http==500||http==502||http==503||http==504;
+    return winhttp==ERROR_WINHTTP_TIMEOUT||winhttp==ERROR_WINHTTP_CANNOT_CONNECT||
+      winhttp==ERROR_WINHTTP_NAME_NOT_RESOLVED||winhttp==ERROR_WINHTTP_CONNECTION_ERROR||
+      winhttp==ERROR_WINHTTP_RESEND_REQUEST;
+  }
+};
+struct Internet {HINTERNET h=nullptr;explicit Internet(HINTERNET v):h(v){if(!h)throw RequestError(GetLastError(),"无法连接共享服务器");}~Internet(){WinHttpCloseHandle(h);}operator HINTERNET()const{return h;}};
 static Json requestJson(const std::string& origin,const std::wstring& path,const Json* body,int timeout=3000){
   Url url(origin,true);Internet session(WinHttpOpen(wide(std::string("XgoatCast/")+AppVersion).c_str(),WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));WinHttpSetTimeouts(session,timeout,timeout,timeout,timeout);
   Internet connection(WinHttpConnect(session,url.host.c_str(),url.port,0));
   Internet req(WinHttpOpenRequest(connection,body?L"POST":L"GET",path.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,url.secure?WINHTTP_FLAG_SECURE:0));
   DWORD redirect=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;WinHttpSetOption(req,WINHTTP_OPTION_REDIRECT_POLICY,&redirect,sizeof(redirect));
   std::string payload=body?body->dump():"";
-  if(!WinHttpSendRequest(req,L"Content-Type: application/json\r\nCache-Control: no-cache\r\n",DWORD(-1),payload.empty()?nullptr:payload.data(),(DWORD)payload.size(),(DWORD)payload.size(),0)||!WinHttpReceiveResponse(req,nullptr))throw std::runtime_error("共享服务器连接中断，请检查网络");
-  DWORD status=0,size=sizeof(status);if(!WinHttpQueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr))throw std::runtime_error("服务器响应无效");
+  if(!WinHttpSendRequest(req,L"Content-Type: application/json\r\nCache-Control: no-cache\r\n",DWORD(-1),payload.empty()?nullptr:payload.data(),(DWORD)payload.size(),(DWORD)payload.size(),0)||!WinHttpReceiveResponse(req,nullptr))throw RequestError(GetLastError(),"共享服务器连接中断，请检查网络");
+  DWORD status=0,size=sizeof(status);if(!WinHttpQueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr))throw RequestError(GetLastError(),"服务器响应无效");
   std::string data;char buffer[8192];DWORD read=0;
-  do{if(!WinHttpReadData(req,buffer,sizeof(buffer),&read))throw std::runtime_error("服务器响应中断");data.append(buffer,read);if(data.size()>1024*1024)throw std::runtime_error("服务器响应过大");}while(read);
-  if(status<200||status>=300){auto error=Json::parse(data,nullptr,false);std::string message="服务器拒绝请求，请回网页检查会话（"+std::to_string(status)+"）";if(error.is_object()&&error.contains("message")&&error["message"].is_string())message=error["message"].get<std::string>();throw std::runtime_error(message);}
-  auto result=Json::parse(data);if(!result.is_object())throw std::runtime_error("服务器响应格式无效");return result;
+  do{if(!WinHttpReadData(req,buffer,sizeof(buffer),&read))throw RequestError(GetLastError(),"服务器响应中断",status>=300?status:0);data.append(buffer,read);if(data.size()>1024*1024)throw std::runtime_error("服务器响应过大");}while(read);
+  if(status<200||status>=300){auto error=Json::parse(data,nullptr,false);std::string message="服务器拒绝请求，请回网页检查会话（"+std::to_string(status)+"）";if(error.is_object()&&error.contains("message")&&error["message"].is_string())message=error["message"].get<std::string>();throw RequestError(0,message.c_str(),status);}
+  auto result=Json::parse(data,nullptr,false);if(!result.is_object())throw std::runtime_error("服务器响应格式无效");return result;
 }
 Json request(const Launch& launch,const std::string& endpoint,const Json* body){
   auto query="/api/share/"+endpoint+"?t="+launch.token+(endpoint=="token"?"&role=publisher&uid=1":endpoint=="preview"?"&role=publisher":"");
@@ -296,34 +307,72 @@ struct Session::Impl : IRtcEngineEventHandler {
   std::string failure;Launch current;Json credentials;IRtcEngine* engine=nullptr;agora::media::IMediaEngine* media=nullptr;track_id_t track=0xffffffff;
   std::string rtcClientId;unsigned long long usageSequence=0;ULONGLONG usageAt=0;bool usageOnline=false;
   Audio audio;ScreenPreview screenPreview;Settings activeSettings;bool paused=false,claimed=false,streaming=false;ULONGLONG poll=0,tokenAt=0;std::string appId;
+  unsigned retries=0;
+  ULONGLONG retryAt=0,retryDeadline=0;
+  std::mutex logLock;
+  std::filesystem::path logPath;
   explicit Impl(HWND h):notify(h){worker=std::thread([this]{run();});}
+  explicit Impl(const std::filesystem::path& testLog):notify(nullptr),logPath(testLog){}
+  // Only fixed event/operation names and numeric codes. Never persist a URL, response or SDK message.
+  void event(const char* name,const char* operation="",int code=0,int reason=0,unsigned attempt=0) noexcept {
+    try{
+      std::lock_guard<std::mutex> guard(logLock);
+      if(logPath.empty())logPath=configDir()/L"session-events.jsonl";
+      if(notify&&std::filesystem::exists(logPath)&&std::filesystem::file_size(logPath)>=512*1024){
+        auto backup=logPath.wstring()+L".1";
+        if(!MoveFileExW(logPath.c_str(),backup.c_str(),MOVEFILE_REPLACE_EXISTING))return;
+      }
+      auto time=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+      std::ofstream file(logPath,std::ios::app);
+      file<<Json{{"utcMs",time},{"version",AppVersion},{"event",name},{"operation",operation},
+        {"code",code},{"reason",reason},{"attempt",attempt}}.dump()<<'\n';
+    }catch(...){}
+  }
+  void resetRetry(){
+    retryAt=retryDeadline=0;retries=0;
+    {std::lock_guard<std::mutex> guard(lock);state.reconnecting=false;}
+    if(notify)PostMessageW(notify,WM_STATE,0,0);
+  }
   ~Impl(){cancel=true;quit=true;changed.notify_all();if(worker.joinable())worker.join();}
   void update(Phase p,std::wstring message){ {std::lock_guard<std::mutex> guard(lock);state.phase=p;state.message=std::move(message);}PostMessageW(notify,WM_STATE,0,0);}
   Snapshot snapshot(){std::lock_guard<std::mutex> guard(lock);state.programAudio=audio.status();return state;}
   void enqueue(std::function<void()> fn){{std::lock_guard<std::mutex> guard(queueLock);commands.push_back(std::move(fn));}changed.notify_all();}
-  void fail(std::string message){std::lock_guard<std::mutex> guard(errorLock);if(failure.empty())failure=std::move(message);}
+  bool fail(std::string message){
+    std::lock_guard<std::mutex> guard(errorLock);
+    if(!failure.empty())return false;
+    failure=std::move(message);return true;
+  }
   void ensure(){if(cancel||quit)throw std::runtime_error("共享已取消");std::lock_guard<std::mutex> guard(errorLock);if(!failure.empty())throw std::runtime_error(failure);}
-  void sdk(int ret,const char* action){if(ret<0)throw std::runtime_error(std::string(action)+"失败（"+std::to_string(ret)+"）");}
+  void sdk(int ret,const char* action){if(ret<0){event("sdk_error","",ret);throw std::runtime_error(std::string(action)+"失败（"+std::to_string(ret)+"）");}}
   void onJoinChannelSuccess(const char*,uid_t,int) override{joined=true;}
   void onLeaveChannel(const RtcStats&) override{joined=false;left=true;}
-  void onError(int err,const char*) override{fail("声网连接错误（"+std::to_string(err)+"）");}
+  void onError(int err,const char*) override{event("rtc_error","",err);fail("声网连接错误（"+std::to_string(err)+"）");}
   void onTokenPrivilegeWillExpire(const char*) override{renew=true;}
   void onRequestToken() override{renew=true;}
   void onLocalVideoStateChanged(VIDEO_SOURCE_TYPE source,LOCAL_VIDEO_STREAM_STATE status,LOCAL_VIDEO_STREAM_REASON reason) override {
-    if(source==VIDEO_SOURCE_SCREEN_PRIMARY&&(status==LOCAL_VIDEO_STREAM_STATE_FAILED||reason==LOCAL_VIDEO_STREAM_REASON_SCREEN_CAPTURE_WINDOW_CLOSED))fail("共享窗口已关闭或采集不可用");
+    if(source==VIDEO_SOURCE_SCREEN_PRIMARY&&(status==LOCAL_VIDEO_STREAM_STATE_FAILED||reason==LOCAL_VIDEO_STREAM_REASON_SCREEN_CAPTURE_WINDOW_CLOSED)){event("capture_failed","video",status,reason);fail("共享窗口已关闭或采集不可用");}
   }
-  void onConnectionStateChanged(CONNECTION_STATE_TYPE status,CONNECTION_CHANGED_REASON_TYPE) override{if(status==CONNECTION_STATE_FAILED)fail("声网连接已断开");}
-  void destroy(){screenPreview.enable(false);audio.stop();audio.restrictTrees();if(engine){if(media)media->registerVideoFrameObserver(nullptr);engine->stopScreenCapture();engine->leaveChannel();if(media&&track!=0xffffffff)media->destroyCustomAudioTrack(track);if(media){media->release();media=nullptr;}engine->release();engine=nullptr;}track=0xffffffff;joined=false;appId.clear();}
+  void onConnectionStateChanged(CONNECTION_STATE_TYPE status,CONNECTION_CHANGED_REASON_TYPE reason) override{
+    event("rtc_state","",status,reason);
+    {std::lock_guard<std::mutex> guard(lock);state.rtcReconnecting=status==CONNECTION_STATE_RECONNECTING;}
+    if(notify)PostMessageW(notify,WM_STATE,0,0);
+    if(status==CONNECTION_STATE_FAILED)fail("声网连接已断开");
+  }
+  void destroy(){screenPreview.enable(false);audio.stop();audio.restrictTrees();if(engine){if(media)media->registerVideoFrameObserver(nullptr);engine->stopScreenCapture();engine->leaveChannel();if(media&&track!=0xffffffff)media->destroyCustomAudioTrack(track);if(media){media->release();media=nullptr;}engine->release();engine=nullptr;}track=0xffffffff;joined=false;appId.clear();
+    std::lock_guard<std::mutex> guard(lock);state.rtcReconnecting=false;
+  }
   void reportRtc(bool online){
     if(rtcClientId.empty())return;
     Json body{{"eventType","rtc_state"},{"role","publisher"},{"clientId",rtcClientId},{"presenceId",current.clientId},{"uid",1},{"sequence",++usageSequence},{"online",online},{"video",false}};
-    try{request(current,"telemetry",&body);}catch(...){/* A missed report is bounded by the server lease. */}
+    try{request(current,"telemetry",&body);}catch(const RequestError& e){event("request_failed","telemetry",e.http,e.winhttp);}catch(...){/* A missed report is bounded by the server lease. */}
     usageOnline=online;usageAt=GetTickCount64()+30000;
   }
   void halt(bool notifyServer=true){
+    if(streaming||claimed)event("halt",quit?"exit":cancel?"cancel":notifyServer?"local":"remote",0,0,retries);
     bool wasClaimed=claimed;claimed=false;streaming=false;paused=false;destroy();
+    if(retries)resetRetry();
     if(usageOnline)reportRtc(false);
-    if(wasClaimed&&notifyServer)try{Json body{{"clientId",current.clientId}};request(current,"stop",&body);}catch(...){}
+    if(wasClaimed&&notifyServer)try{Json body{{"clientId",current.clientId}};request(current,"stop",&body);}catch(const RequestError& e){event("request_failed","stop",e.http,e.winhttp);}catch(...){}
     std::lock_guard<std::mutex> guard(errorLock);failure.clear();
   }
   void init(bool publishing=false){
@@ -391,7 +440,7 @@ struct Session::Impl : IRtcEngineEventHandler {
     std::lock_guard<std::mutex> guard(lock);state.agoraAccountLabel=wide(label);state.budgetText=std::move(text);state.estimatedRemainingSec=seconds;
     state.budgetDetail=(status=="calibrated_estimate"?L"官方用量校准后的估算":status=="unknown_mode_estimate"?L"校准估算 · 部分模式未知":L"本地估算")+std::wstring(L" · 安全余量预留 300 标准分钟，服务端每 30 秒更新");
   }
-  Json info(){auto j=request(current,"info");ensure();if(j.value("status","")=="ended")throw std::runtime_error("共享会话已结束，请重新获取链接");if(!streaming&&(j.value("status","")=="active"||j.value("status","")=="auto_paused"))throw std::runtime_error("此会话正在共享，请先在网页停止当前共享");readBudget(j);{std::lock_guard<std::mutex> guard(lock);state.viewers=j.value("viewerCount",0);state.idleSeconds=j.value("idleRemainingSec",-1);state.stoppedSeconds=j.value("stoppedRemainingSec",-1);state.autoPause=j.value("platform",std::string())=="heychat";state.noViewerSeconds=j.value("noViewerRemainingSec",-1);state.observedAt=GetTickCount64();state.serverObservedAt=state.observedAt;state.allowLowLatency=j.value("allowLowLatency",false);state.allowPreference=j.value("allowQualityPreference",false);state.room=wide(j.value("sharerUsername",std::string("共享会话")));state.allowedQualities.clear();if(j.contains("allowedQualities")&&j["allowedQualities"].is_array())for(auto&value:j["allowedQualities"])if(value.is_string()&&qualities.count(value.get<std::string>()))state.allowedQualities.push_back(value.get<std::string>());}PostMessageW(notify,WM_STATE,0,0);return j;}
+  Json info(){auto j=request(current,"info");ensure();if(!streaming&&j.value("status","")=="ended")throw std::runtime_error("共享会话已结束，请重新获取链接");if(!streaming&&(j.value("status","")=="active"||j.value("status","")=="auto_paused"))throw std::runtime_error("此会话正在共享，请先在网页停止当前共享");readBudget(j);{std::lock_guard<std::mutex> guard(lock);state.viewers=j.value("viewerCount",0);state.idleSeconds=j.value("idleRemainingSec",-1);state.stoppedSeconds=j.value("stoppedRemainingSec",-1);state.autoPause=j.value("platform",std::string())=="heychat";state.noViewerSeconds=j.value("noViewerRemainingSec",-1);state.observedAt=GetTickCount64();state.serverObservedAt=state.observedAt;state.allowLowLatency=j.value("allowLowLatency",false);state.allowPreference=j.value("allowQualityPreference",false);state.room=wide(j.value("sharerUsername",std::string("共享会话")));state.allowedQualities.clear();if(j.contains("allowedQualities")&&j["allowedQualities"].is_array())for(auto&value:j["allowedQualities"])if(value.is_string()&&qualities.count(value.get<std::string>()))state.allowedQualities.push_back(value.get<std::string>());}PostMessageW(notify,WM_STATE,0,0);return j;}
   void load(Launch l){
     if(streaming)return;
     halt(false);ensure();{std::lock_guard<std::mutex> guard(lock);state=Snapshot{};}current=std::move(l);update(Phase::Loading,L"正在连接共享页…");
@@ -419,7 +468,7 @@ struct Session::Impl : IRtcEngineEventHandler {
     screenPreview.enable(true);if(media->registerVideoFrameObserver(&screenPreview)<0)screenPreview.enable(false);
     sdk(source.screen?engine->startScreenCaptureByDisplayId(static_cast<unsigned>(source.id),region,capture):engine->startScreenCaptureByWindowId(source.id,region,capture),"采集画面");
     activeSettings=settings;rtcClientId.clear();connectCaptured(false);
-    ensure();streaming=true;paused=false;poll=GetTickCount64()+2000;update(Phase::Sharing,L"正在共享 · 关闭面板后继续");
+    ensure();streaming=true;paused=false;event("sharing");poll=GetTickCount64()+2000;update(Phase::Sharing,L"正在共享 · 关闭面板后继续");
   }
   bool connectCaptured(bool autoResume){
     const auto& settings=activeSettings;
@@ -433,7 +482,7 @@ struct Session::Impl : IRtcEngineEventHandler {
     auto deadline=GetTickCount64()+15000;while(!joined){ensure();if(GetTickCount64()>deadline)throw std::runtime_error("共享连接超时");Sleep(20);}ensure();
     if(rtcClientId.empty()){GUID usageId{};check(CoCreateGuid(&usageId),"创建用量标识");wchar_t usageText[40]{};StringFromGUID2(usageId,usageText,40);rtcClientId=utf8(std::wstring(usageText+1,36));usageSequence=0;}reportRtc(true);
     audio.include(settings.included);
-    if(supportsProcessAudio())audio.start({},[this](const short* pcm){agora::media::IAudioFrameObserverBase::AudioFrame frame;frame.type=agora::media::IAudioFrameObserverBase::FRAME_TYPE_PCM16;frame.samplesPerChannel=480;frame.bytesPerSample=agora::rtc::TWO_BYTES_PER_SAMPLE;frame.channels=2;frame.samplesPerSec=48000;frame.buffer=const_cast<short*>(pcm);frame.renderTimeMs=engine->getCurrentMonotonicTimeInMs();if(media->pushAudioFrame(&frame,track)<0)fail("发送软件声音失败");},[this](auto message){fail(message);});
+    if(supportsProcessAudio())audio.start({},[this](const short* pcm){agora::media::IAudioFrameObserverBase::AudioFrame frame;frame.type=agora::media::IAudioFrameObserverBase::FRAME_TYPE_PCM16;frame.samplesPerChannel=480;frame.bytesPerSample=agora::rtc::TWO_BYTES_PER_SAMPLE;frame.channels=2;frame.samplesPerSec=48000;frame.buffer=const_cast<short*>(pcm);frame.renderTimeMs=engine->getCurrentMonotonicTimeInMs();int result=media->pushAudioFrame(&frame,track);if(result<0&&fail("发送软件声音失败"))event("audio_push_failed","",result);},[this](auto message){event("capture_failed","audio");fail(message);});
     ensure();Json body{{"quality",current.quality},{"clientId",current.clientId},{"lowLatency",current.lowLatency},{"autoResume",autoResume}};
     // Treat a lost start response as possibly claimed, so cleanup still attempts server stop.
     claimed=true;auto response=request(current,"start",&body);if(!response.value("ok",false)){
@@ -447,34 +496,155 @@ struct Session::Impl : IRtcEngineEventHandler {
     audio.stop();sdk(engine->enableLocalAudio(false),"暂停麦克风");
     left=false;sdk(engine->leaveChannel(),"暂停传输");
     auto deadline=GetTickCount64()+5000;while(!left){ensure();if(GetTickCount64()>deadline)throw std::runtime_error("暂停传输超时");Sleep(20);}
-    reportRtc(false);paused=true;renew=false;
+    reportRtc(false);paused=true;renew=false;event("auto_paused");
     update(Phase::AutoPaused,L"无人观看，已暂停传输；有人加入将自动恢复");
   }
-  void resumeRtc(){
-    auto next=request(current,"token");ensure();
-    if(next.value("appId","")!=appId||next.value("channel","")!=credentials.value("channel","")||next.value("uid",0u)!=credentials.value("uid",0u))throw std::runtime_error("共享身份已变化，请重新开始");
+  void resumeRtc(const Json& next){
     credentials=next;if(!connectCaptured(true))return;paused=false;renew=false;
     tokenAt=GetTickCount64()+std::max(10,credentials.value("expireSec",3600)-60)*1000ULL;
-    update(Phase::Sharing,L"已自动恢复共享");
+    event("resumed");update(Phase::Sharing,L"已自动恢复共享");
+  }
+  void stopSharing(){
+    event("user_stop");update(Phase::Stopping,L"正在停止共享…");
+    halt();cancel=false;update(current.server.empty()?Phase::Idle:Phase::Ready,L"共享已停止");
+  }
+  bool expiredRetry(){
+    if(!retries||GetTickCount64()<retryDeadline)return false;
+    event("retry_timeout","",0,0,retries);
+    halt(false);update(Phase::Failed,L"重连超时，已停止共享，请从网页重新发起");
+    return true;
+  }
+  void controlError(const char* operation,const RequestError& e){
+    auto now=GetTickCount64();
+    if(!e.transient()){
+      event("request_rejected",operation,e.http,e.winhttp,retries);
+      halt(false);update(Phase::Failed,wide(e.what()));return;
+    }
+    if(!retries)retryDeadline=now+30000;
+    ++retries;
+    event("retry",operation,e.http,e.winhttp,retries);
+    if(expiredRetry())return;
+    retryAt=now+(retries==1?1000:retries==2?2000:4000);
+    if(retries==1){
+      {std::lock_guard<std::mutex> guard(lock);state.reconnecting=true;}
+      if(notify)PostMessageW(notify,WM_STATE,0,0);
+    }
   }
   void tick(){
     if(engine&&GetTickCount64()>=microphonePoll)refreshMicrophones();
-    if(!streaming){if(!current.server.empty()&&snapshot().phase==Phase::Ready&&GetTickCount64()>=poll){poll=GetTickCount64()+2000;info();}return;}ensure();auto now=GetTickCount64();
-    if(now>=poll){poll=now+2000;auto j=info();auto status=j.value("status",std::string());
-      bool heartbeatGrace=status=="grace"&&j.value("graceReason",std::string())=="heartbeat";
-      if((status!="active"&&status!="auto_paused"&&!heartbeatGrace)||j.value("publisherClientId",std::string())!=current.clientId){halt(false);update(Phase::Ready,L"共享已从网页停止");return;}
-      Json body{{"clientId",current.clientId}};if(!request(current,"heartbeat",&body).value("ok",false))throw std::runtime_error("服务器已停止共享");
-      if(status=="auto_paused"){if(!paused)pauseRtc();if(j.value("viewerCount",0)>0)resumeRtc();}
+    auto now=GetTickCount64();
+    if(!streaming){
+      if(!current.server.empty()&&snapshot().phase==Phase::Ready&&now>=poll){poll=now+2000;info();}
+      return;
     }
-    if(paused)return;
-    if(renew||now>=tokenAt){auto token=request(current,"token");ensure();if(token.value("appId","")!=appId||token.value("channel","")!=credentials.value("channel","")||token.value("uid",0u)!=credentials.value("uid",0u))throw std::runtime_error("共享配置已变更，请重新开始");sdk(engine->renewToken(token.at("token").get<std::string>().c_str()),"续期共享");renew=false;tokenAt=now+std::max(10,token.value("expireSec",3600)-60)*1000ULL;}
-    if(now>=usageAt)reportRtc(joined);
+    ensure();
+    if(expiredRetry()||now<retryAt)return;
+    const char* operation="info";
+    Json resumeToken;
+    try{
+      bool resume=false;
+      if(retries||now>=poll){
+        auto j=info();
+        auto status=j.value("status",std::string());
+        bool heartbeatGrace=status=="grace"&&j.contains("graceReason")&&j["graceReason"]=="heartbeat";
+        bool owner=j.contains("publisherClientId")&&j["publisherClientId"]==current.clientId;
+        if(!owner||(status!="active"&&status!="auto_paused"&&!heartbeatGrace)){
+          event(status=="ended"?"session_ended":!owner?"owner_lost":"server_stopped");
+          halt(false);update(status=="ended"?Phase::Failed:Phase::Ready,
+            status=="ended"?L"共享会话已结束，请重新获取链接":L"共享已从网页停止");return;
+        }
+        if(expiredRetry())return;
+        if(status=="auto_paused"&&!paused){if(!engine)throw std::runtime_error("Missing RTC engine");pauseRtc();}
+        ensure();
+        operation="heartbeat";
+        Json body{{"clientId",current.clientId}};
+        auto ack=request(current,"heartbeat",&body);ensure();
+        if(!ack.value("ok",false)){
+          event("heartbeat_rejected");halt(false);update(Phase::Ready,L"服务器已停止共享");return;
+        }
+        if(expiredRetry())return;
+        poll=GetTickCount64()+2000;
+        resume=status=="auto_paused"&&j.value("viewerCount",0)>0;
+      }
+      if(resume||(!paused&&(renew||GetTickCount64()>=tokenAt))){
+        operation="token";
+        auto token=request(current,"token");ensure();
+        if(expiredRetry())return;
+        if(token.value("appId","")!=appId||token.value("channel","")!=credentials.value("channel","")||token.value("uid",0u)!=credentials.value("uid",0u)){
+          event("identity_changed");halt(false);update(Phase::Failed,L"共享身份已变化，请重新开始");return;
+        }
+        if(!engine)throw std::runtime_error("Missing RTC engine");
+        if(resume)resumeToken=std::move(token);
+        else{
+          sdk(engine->renewToken(token.at("token").get<std::string>().c_str()),"续期共享");
+          renew=false;tokenAt=GetTickCount64()+std::max(10,token.value("expireSec",3600)-60)*1000ULL;
+          event("renewed");
+        }
+      }
+    }catch(const RequestError& e){
+      ensure();controlError(operation,e);return;
+    }
+    if(retries){event("recovered","",0,0,retries);resetRetry();}
+    // Joining RTC and POST /start are not replayable after an ambiguous response.
+    if(!resumeToken.is_null()){ensure();resumeRtc(resumeToken);}
+    if(!paused&&GetTickCount64()>=usageAt)reportRtc(joined);
   }
   void run(){CoInitializeEx(nullptr,COINIT_MULTITHREADED);while(!quit){std::function<void()> fn;{std::unique_lock<std::mutex> guard(queueLock);changed.wait_for(guard,std::chrono::milliseconds(100),[this]{return quit||!commands.empty();});if(quit)break;if(!commands.empty()){fn=std::move(commands.front());commands.pop_front();}}
-      try{if(fn)fn();tick();}catch(const std::exception&e){halt();update(cancel?Phase::Ready:Phase::Failed,wide(e.what()));}}
+      try{if(fn)fn();tick();}
+      catch(const RequestError& e){
+        if(cancel||quit)continue;
+        event("request_failed","command",e.http,e.winhttp);
+        halt(e.http!=401&&e.http!=403);update(Phase::Failed,wide(e.what()));
+      }
+      catch(const std::exception& e){
+        if(cancel||quit)continue;
+        event("session_error",fn?"command":"tick");halt();update(Phase::Failed,wide(e.what()));
+      }}
     halt();CoUninitialize();
   }
 };
+// Drive the same WinHTTP and session tick against a loopback fixture, without joining RTC.
+void Session::recoveryTest(const std::string& origin,const std::wstring& output){
+  if(!std::regex_match(origin,std::regex("http://127[.]0[.]0[.]1:[0-9]{1,5}")))throw std::runtime_error("Loopback required");
+  Impl p{std::filesystem::path(output)};
+  auto check=[](bool ok){if(!ok)throw std::runtime_error("Session recovery assertion failed");};
+  auto active=[&]{
+    p.current.server=origin;p.current.token="fixture-secret";p.current.clientId="fixture-owner";
+    p.streaming=p.claimed=p.joined=true;p.paused=false;p.renew=false;
+    p.state.phase=Phase::Sharing;p.poll=0;p.tokenAt=p.usageAt=GetTickCount64()+60000;
+  };
+  auto stopped=[&]{check(!p.claimed&&!p.streaming&&!p.joined&&!p.snapshot().reconnecting&&!p.retries);};
+  auto retry=[&]{
+    p.retryAt=0;p.tick();
+    check(p.streaming&&p.claimed&&p.joined&&p.snapshot().reconnecting&&p.retryAt>GetTickCount64());
+  };
+  active();retry(); // info timeout
+  auto deadline=p.retryDeadline;
+  p.tick();check(p.retries==1);
+  p.onConnectionStateChanged(CONNECTION_STATE_RECONNECTING,CONNECTION_CHANGED_INTERRUPTED);
+  check(p.snapshot().rtcReconnecting);
+  while(p.retries==1&&GetTickCount64()<deadline){Sleep(50);p.tick();}
+  check(p.retries==2&&p.retryDeadline==deadline); // heartbeat busy
+  retry();check(p.retries==3&&p.retryDeadline==deadline); // info unavailable
+  p.retryAt=0;p.tick(); // heartbeat grace, same owner
+  check(p.streaming&&p.joined&&p.claimed&&!p.snapshot().reconnecting&&!p.retries);
+  check(p.snapshot().rtcReconnecting);
+  p.onConnectionStateChanged(CONNECTION_STATE_CONNECTED,CONNECTION_CHANGED_REJOIN_SUCCESS);
+  check(!p.snapshot().rtcReconnecting);
+  p.poll=0;retry();p.retryAt=0;p.tick();stopped(); // web stop during backoff
+  active();p.tick();stopped(); // publisher changed
+  active();p.tick();stopped(); // heartbeat refused
+  active();p.tick();stopped(); // forbidden
+  active();p.tick();stopped(); // ended
+  active();p.renew=true;retry();check(p.renew);p.retryAt=0;p.tick();stopped(); // changed identity
+  active();p.paused=true;p.joined=false;p.state.phase=Phase::AutoPaused;
+  p.tick();check(p.paused&&p.retries==1&&!p.joined);
+  p.retryAt=0;p.tick();check(p.paused&&!p.retries&&!p.joined);
+  p.halt(false);
+  active();retry();p.retryDeadline=GetTickCount64();p.tick();stopped();
+  active();retry();p.cancel=true;p.stopSharing();stopped();check(p.state.phase==Phase::Ready);
+  p.event("test_passed");
+}
 Session::Session(HWND h):impl(std::make_unique<Impl>(h)){}
 Session::~Session()=default;
 bool Session::allowAudioTree(const AudioTree& tree){return impl->audio.allowTree(tree);}
@@ -488,8 +658,8 @@ void Session::updateAudio(Settings settings){impl->enqueue([p=impl.get(),setting
 void Session::refreshMicrophones(){impl->enqueue([p=impl.get()]{p->refreshMicrophones();});}
 void Session::selectMicrophone(std::string id){impl->enqueue([p=impl.get(),id=std::move(id)]{p->selectMicrophone(id);});}
 Microphones Session::microphones(){std::lock_guard<std::mutex> guard(impl->lock);return impl->microphones;}
-void Session::stop(){impl->cancel=true;impl->enqueue([p=impl.get()]{p->update(Phase::Stopping,L"正在停止共享…");p->halt();p->cancel=false;p->update(p->current.server.empty()?Phase::Idle:Phase::Ready,L"共享已停止");});}
-void Session::end(){impl->cancel=true;impl->enqueue([p=impl.get()]{p->update(Phase::Stopping,L"正在结束会话…");p->halt(false);p->cancel=false;Json body{{"clientId",p->current.clientId}};request(p->current,"end",&body);p->current.server.clear();{std::lock_guard<std::mutex> guard(p->lock);p->state.idleSeconds=0;p->state.stoppedSeconds=-1;p->state.noViewerSeconds=-1;}p->update(Phase::Ready,L"共享会话已结束，请从网页重新发起");});}
+void Session::stop(){impl->cancel=true;impl->enqueue([p=impl.get()]{p->stopSharing();});}
+void Session::end(){impl->cancel=true;impl->enqueue([p=impl.get()]{p->event("user_end");p->update(Phase::Stopping,L"正在结束会话…");p->halt(false);p->cancel=false;Json body{{"clientId",p->current.clientId}};request(p->current,"end",&body);p->current.server.clear();{std::lock_guard<std::mutex> guard(p->lock);p->state.idleSeconds=0;p->state.stoppedSeconds=-1;p->state.noViewerSeconds=-1;}p->update(Phase::Ready,L"共享会话已结束，请从网页重新发起");});}
 Snapshot Session::snapshot(){return impl->snapshot();}
 std::shared_ptr<const PreviewFrame> Session::preview(){return impl->screenPreview.snapshot();}
 }

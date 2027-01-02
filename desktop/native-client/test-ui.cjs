@@ -32,7 +32,7 @@ const report = path.join(output, 'interaction.json');
 run(['--ui-test', report]);
 const interactions = JSON.parse(fs.readFileSync(report, 'utf8'));
 for (const key of [
-  'aboutDialog', 'trayHoverRendering', 'updatePrompt', 'microphoneSelection', 'sharedStatusFooter', 'accountBudget', 'inlineAutoPause', 'autoPaused', 'stoppedCountdown', 'endSession', 'framelessWindow', 'dpiIcons', 'waitingConnection', 'connectionPriority', 'trayMenuPlacement', 'blockedSmallPanel', 'customMenus', 'selectionPreview', 'qualityMenuPolicy', 'pointerCancellation', 'sourceSelection', 'compactHitTargets', 'waitingGuard',
+  'aboutDialog', 'trayHoverRendering', 'updatePrompt', 'microphoneSelection', 'sharedStatusFooter', 'reconnecting', 'accountBudget', 'inlineAutoPause', 'autoPaused', 'stoppedCountdown', 'endSession', 'framelessWindow', 'dpiIcons', 'waitingConnection', 'connectionPriority', 'trayMenuPlacement', 'blockedSmallPanel', 'customMenus', 'selectionPreview', 'qualityMenuPolicy', 'pointerCancellation', 'sourceSelection', 'compactHitTargets', 'waitingGuard',
   'reducedMotion', 'immediateExpansion', 'countdownSemantics', 'hoverHints',
   'independentSoundPanel', 'compactControlsHidden', 'layoutBounds', 'scrollRegions',
   'titlebarHitTargets', 'automaticLayout', 'compactAudioInteraction',
@@ -42,6 +42,9 @@ const policyReport = path.join(output, 'policy.txt');
 run(['--self-test', policyReport]);
 assert.match(fs.readFileSync(policyReport, 'utf8'), /tests passed/);
 run(['--smoke']);
+const recovery = spawnSync(process.execPath, [path.join(__dirname, 'test-recovery.cjs'), exe, output],
+  {timeout: 30000, windowsHide: true, stdio: 'inherit'});
+assert.equal(recovery.status, 0, 'Session recovery failed');
 const result = {renders: renders.map(([,name,width,height]) => ({name,width,height})), interactions, policy: true, startup: true};
 fs.writeFileSync(path.join(output, 'results.json'), JSON.stringify(result, null, 2));
 console.log(JSON.stringify({output, ...result}, null, 2));

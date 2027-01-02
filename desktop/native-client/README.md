@@ -1,7 +1,9 @@
-# XgoatCast 原生 Windows 客户端 0.0.1-beta.5（自用构建）
+# XgoatCast 原生 Windows 客户端 0.0.1-beta.6（自用构建）
 
 使用 Windows x64 安装包安装，无需安装 .NET 或登录账号。
 请勿单独移动 EXE：旁边的 DLL 必须保留。
+
+共享中出现「网络波动，正在重连」时不必重新选画面。客户端会保留采集并尝试在 30 秒内重新确认会话；如需立即停止，请直接点停止。排查中断时可查看 `%LOCALAPPDATA%\XgoatCast\session-events.jsonl`（时间为 UTC 毫秒，单文件约 512 KiB，保留一份轮换备份）。
 
 安装包的构建流程见 [Windows 客户端发布与更新](../../docs/WINDOWS_CLIENT_RELEASE.md)。此自用版本不检查作者的更新清单；托盘「关于 → 下载自用更新」打开[本仓库 Actions](https://github.com/wdsjjszr/XgoatCast/actions/workflows/windows-client.yml)，避免被替换成不含本仓库会话改造的官方客户端。
 

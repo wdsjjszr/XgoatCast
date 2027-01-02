@@ -112,7 +112,7 @@ struct Snapshot {
   Phase phase = Phase::Idle;
   std::wstring message = L"从网页进入共享，无需登录";
   int viewers=0, idleSeconds=-1, stoppedSeconds=-1, noViewerSeconds=-1;
-  bool autoPause=false;
+  bool autoPause=false,reconnecting=false,rtcReconnecting=false;
   AudioStatus programAudio;
   ULONGLONG observedAt=0,serverObservedAt=0;
   std::wstring room;
@@ -125,6 +125,7 @@ struct Snapshot {
 class Session {
  public:
   Session(HWND notify);
+  static void recoveryTest(const std::string& origin,const std::wstring& output);
   ~Session();
   void launch(Launch launch, Settings settings);
   void refresh();
